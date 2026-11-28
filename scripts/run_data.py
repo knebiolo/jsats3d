@@ -273,18 +273,28 @@ def drag_figures_command(output_db, out_dir, run_file=None):
 def _run_fish_figures(output_db, out_dir, tags=None, run_file=None):
     """Run fish_figures_2025.py as a step."""
     cmd = fish_figures_command(output_db, out_dir, tags=tags, run_file=run_file)
-    result = subprocess.run(cmd, cwd=REPO)
+    result = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
+    if result.stdout:
+        print(result.stdout, end="")
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
     if result.returncode != 0:
-        raise RuntimeError("fish figures failed (exit %d)" % result.returncode)
+        raise RuntimeError("fish figures failed (exit %d)\nstdout:\n%s\nstderr:\n%s"
+                           % (result.returncode, result.stdout, result.stderr))
     print("Fish figures written to: %s" % out_dir)
 
 
 def _run_drag_figures(output_db, out_dir, run_file=None):
     """Run drag_test_figures_2025.py as a step."""
     cmd = drag_figures_command(output_db, out_dir, run_file=run_file)
-    result = subprocess.run(cmd, cwd=REPO)
+    result = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
+    if result.stdout:
+        print(result.stdout, end="")
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
     if result.returncode != 0:
-        raise RuntimeError("drag test figures failed (exit %d)" % result.returncode)
+        raise RuntimeError("drag test figures failed (exit %d)\nstdout:\n%s\nstderr:\n%s"
+                           % (result.returncode, result.stdout, result.stderr))
     print("Drag test figures written to: %s" % out_dir)
 
 

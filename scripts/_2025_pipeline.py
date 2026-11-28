@@ -22,6 +22,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")  # legacy code calls plt.show() per r
 
 import argparse
 import json
+import multiprocessing
 import shutil
 import sqlite3
 import subprocess
@@ -531,6 +532,29 @@ def reject_outside_hull(out, tag, hull_eq, margin_m):
     return rejected
 
 
+# ----------------------------------------------------------------------------------------------- parallel worker
+
+def _positions_worker(db, tag, receivers_3d, out, figures, max_receivers, keep_deep, deep):
+    """Worker for parallel positions: runs Deng for a single tag.
+
+    Module-level function with picklable args only. Returns a small dict.
+    """
+    import time
+    pos = jsats3d.position(tag, receivers_3d, db, out, figures)
+    if pos.tag_data.empty:
+        return {"tag": tag, "none": True}
+    if max_receivers > 0:
+        pos.tag_data, _swapped = cap_receivers(pos.tag_data, max_receivers, deep if keep_deep else ())
+    t = time.time()
+    pos.Deng()
+    return {
+        "tag": tag, "none": False,
+        "deng_s": round(time.time() - t, 1),
+        "A_found": int((pos.DengSolutionA_unfiltered.comment == "solution found").sum()),
+        "B_found": int((pos.DengSolutionB_unfiltered.comment == "solution found").sum()),
+    }
+
+
 def positions_run(c):
     """Step 10: Deng for each fish tag with the configured 3D receivers (roots A and B written per tag)."""
     out = Path(lp.fresh_folder(c.work / "positions"))
@@ -541,27 +565,78 @@ def positions_run(c):
         from scipy.spatial import ConvexHull
         rec = lp.query(c.db, "select Rec_ID, X_t, Y_t from tblReceiver").set_index("Rec_ID")
         hull_eq = ConvexHull(rec.loc[c.receivers_3d, ["X_t", "Y_t"]].astype(float).to_numpy()).equations
+
     notes = {"settings": s}
-    for tag in c.tags:
-        pos = jsats3d.position(tag, c.receivers_3d, str(c.db), str(out), str(c.work / "figures"))
-        if pos.tag_data.empty:
-            raise RuntimeError("check failed: no filtered detections for %s" % tag)
-        note = {}
-        if s["max_receivers"] > 0:
-            pos.tag_data, note["deep_swapped"] = cap_receivers(pos.tag_data, s["max_receivers"],
-                                                               c.deep if s["keep_deep"] else ())
-        t = time.time()
-        pos.Deng()
-        note["deng_s"] = round(time.time() - t, 1)
-        note["A_found"] = int((pos.DengSolutionA_unfiltered.comment == "solution found").sum())
-        note["B_found"] = int((pos.DengSolutionB_unfiltered.comment == "solution found").sum())
-        if hull_eq is not None:
-            note["outside_array"] = reject_outside_hull(out, tag, hull_eq, s["hull_margin_m"])
-        print("DENG %s: %s" % (tag, note), flush=True)
-        notes[tag] = note
+
+    if c.workers <= 1:
+        # Serial path (unchanged from legacy)
+        for tag in c.tags:
+            pos = jsats3d.position(tag, c.receivers_3d, str(c.db), str(out), str(c.work / "figures"))
+            if pos.tag_data.empty:
+                raise RuntimeError("check failed: no filtered detections for %s" % tag)
+            note = {}
+            if s["max_receivers"] > 0:
+                pos.tag_data, note["deep_swapped"] = cap_receivers(pos.tag_data, s["max_receivers"],
+                                                                   c.deep if s["keep_deep"] else ())
+            t = time.time()
+            pos.Deng()
+            note["deng_s"] = round(time.time() - t, 1)
+            note["A_found"] = int((pos.DengSolutionA_unfiltered.comment == "solution found").sum())
+            note["B_found"] = int((pos.DengSolutionB_unfiltered.comment == "solution found").sum())
+            if hull_eq is not None:
+                note["outside_array"] = reject_outside_hull(out, tag, hull_eq, s["hull_margin_m"])
+            print("DENG %s: %s" % (tag, note), flush=True)
+            notes[tag] = note
+    else:
+        # Parallel path: submit tags largest-first for better load balancing
+        tag_counts = lp.query(c.db,
+            "select Tag_ID, count(*) n from tblDetectionFilterSecondary group by Tag_ID")
+        tag_size = dict(zip(tag_counts.Tag_ID, tag_counts.n))
+        sorted_tags = sorted(c.tags, key=lambda t: tag_size.get(t, 0), reverse=True)
+
+        print("POSITIONS: %d tags, %d workers, submitting largest-first" % (len(c.tags), c.workers), flush=True)
+        pool = multiprocessing.get_context("spawn").Pool(
+            processes=c.workers, maxtasksperchild=1)
+        async_results = []
+        for tag in sorted_tags:
+            async_results.append(pool.apply_async(
+                _positions_worker,
+                (str(c.db), tag, list(c.receivers_3d), str(out),
+                 str(c.work / "figures"), s["max_receivers"], s["keep_deep"],
+                 list(c.deep))))
+
+        # Collect results in c.tags order
+        results = {}
+        for ar in async_results:
+            try:
+                result = ar.get(timeout=3600)
+            except Exception:
+                pool.terminate()
+                raise
+            results[result["tag"]] = result
+
+        # Build notes in c.tags order, check for first empty tag
+        for tag in c.tags:
+            if tag not in results:
+                raise RuntimeError("check failed: worker did not return for %s" % tag)
+            result = results[tag]
+            if result["none"]:
+                raise RuntimeError("check failed: no filtered detections for %s" % tag)
+            note = {"deng_s": result["deng_s"],
+                    "A_found": result["A_found"],
+                    "B_found": result["B_found"]}
+            if hull_eq is not None:
+                note["outside_array"] = reject_outside_hull(out, tag, hull_eq, s["hull_margin_m"])
+            notes[tag] = note
+            print("DENG %s: %s" % (tag, note), flush=True)
+
+        pool.close()
+        pool.join()
+
     if not any(out.glob("*.csv")):
         raise RuntimeError("check failed: Deng wrote no position files")
     return notes
+
 
 
 def export_done(c):
@@ -1028,7 +1103,7 @@ def build_context(args):
                            reference_2d=[r for r in (merged_pos.get("receivers_2d") or receivers_3d) if r not in deep],
                            tags=tags, deng=deng, deng_tags=deng_tags,
                            window_start=str(study["synch_time_start"]), window_end=str(study["synch_time_end"]),
-                           drag_plots=drag_plots,
+                           drag_plots=drag_plots, workers=int(getattr(args, "workers", 1) or 1),
                            _positioning=merged_pos, _ats=merged_ats)
 
 
@@ -1082,6 +1157,7 @@ def main(argv=None):
     parser.add_argument("--init-from", metavar="DB", help="what-if: create --db as a reset copy of DB (derived tables dropped, config receivers)")
     parser.add_argument("--swap", nargs=2, action="append", metavar=("REC_A", "REC_B"), help="with --init-from: exchange two hydrophone positions")
     parser.add_argument("--no-drag-plots", action="store_true", help="skip drag plot steps (12, 12b, 12c)")
+    parser.add_argument("--workers", type=int, default=1, help="parallel workers for positioning step (default: 1)")
     args = parser.parse_args(argv)
     names = [s[0] for s in STEPS]
     if args.list:
