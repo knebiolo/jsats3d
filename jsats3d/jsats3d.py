@@ -1444,13 +1444,14 @@ class position():
     
     A method to implement Daniel Deng's exact solution and an ordinary least squares 
     statistical method.'''
-    def __init__(self,tag,resolved_clocks,projectDB,outputWS,figureWS):
+    def __init__(self,tag,resolved_clocks,projectDB,outputWS,figureWS,time_bans=None):
         # set important variables and identifiers
         self.tag = tag                                                         # current tag
         self.resolved_clocks = resolved_clocks                                 # not all clocks can be fixed, this should only be those appropriate for modeling 
         self.projectDB = projectDB                                             # the project database, aka dbDir
         self.outputWS = outputWS                                               # where are we going to put the t,X,Y,Z table?
         self.figureWS = figureWS                                               # everyone loves a pretty picture, let's save it for posterity
+        self.time_bans = time_bans or {}                                       # per-receiver time ban windows for Deng
 
         # connect to project database and get this tag's data at each resolved clock        
         conn = sqlite3.connect(projectDB, timeout = 30.0)
@@ -1594,6 +1595,14 @@ class position():
             tDat = self.tag_data.iloc[by_trans[j]] if j in by_trans else no_rows                   # get data associated with this transmission
             tDat['timeStampFix'] = pd.to_datetime(tDat['seconds_fix'], unit = 's')
             tDat['timeStampOriginal'] = pd.to_datetime(tDat['seconds_fix'], unit = 's')
+            # Apply receiver time bans: exclude banned receivers during their ban windows
+            if self.time_bans:
+                trans_time = tDat['seconds_fix'].iloc[0]
+                banned_in_trans = [rec for rec in tDat['Rec_ID'].unique()
+                                   if rec in self.time_bans
+                                   and self.time_bans[rec][0] <= trans_time <= self.time_bans[rec][1]]
+                if banned_in_trans:
+                    tDat = tDat[~tDat['Rec_ID'].isin(banned_in_trans)].copy()
             if len(tDat) >= 4: # in a perfect world, we have enogh receivers with enough observations to calculate a solution, we need at least 4
                 if print_output == True:
                     print (len(tDat))

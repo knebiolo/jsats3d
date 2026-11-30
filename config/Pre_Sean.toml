@@ -93,7 +93,15 @@ output_dir      = ''
 [figures]
 depth_floor_m        = -16.0
 depth_floor_margin_m = 4.0
-fish_products        = ['plan_time', 'depth_time']
+fish_products = ['plan_time', 'plan_depth', 'depth_time']
+
+# Receiver time bans for Deng positioning.
+# Receivers still work for clock sync, beacon processing, etc.
+# One [[receiver_time_bans]] block per receiver ban.
+[[receiver_time_bans]]
+receiver = "ZOI04"
+start = "2025-07-10T13:00:00-07:00"
+end = "2025-07-16T15:00:00-07:00"
 
 [outputs]
 positions             = true

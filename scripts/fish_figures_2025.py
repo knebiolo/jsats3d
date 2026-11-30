@@ -175,7 +175,7 @@ def write_fish_positions(con, out, tags, consensus, floor_m):
                            [STATUS_POSITIONED, STATUS_FEW, STATUS_FAILED, STATUS_OUT], default=STATUS_DISAGREE)
         frames.append(pd.DataFrame({
             "AT_code": tag,
-            "datetime_utc": pd.to_datetime(t, unit="s", utc=True).strftime("%Y-%m-%dT%H:%M:%S").str[:-3] + "+00:00",
+            "datetime_utc": pd.to_datetime(t, unit="s", utc=True).strftime("%Y-%m-%dT%H:%M:%S") + "+00:00",
             "x_m": m.x.astype(float).round(1), "y_m": m.y.astype(float).round(1),
             "z_m": m.z.astype(float).round(1),
             "x_std": m.x_std.astype(float).round(1), "y_std": m.y_std.astype(float).round(1),

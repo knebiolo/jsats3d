@@ -251,7 +251,7 @@ def deep_positions_run(c):
         sols = getattr(pos, "DengSolution%s_unfiltered" % root) if pos is not None else pd.DataFrame({"comment": []})
         sols = sols[sols.comment == "solution found"]
         if sols.empty and r in c.deep:
-            # Not enough receivers to solve — keep configured position
+            # Not enough receivers to solve â€” keep configured position
             notes[r] = {"found": 0, "references": len(refs), "skipped": "insufficient receivers, using configured position"}
             rows.append((r, rec.at[r, "Tag_ID"], float(rec.at[r, "X_t"]), float(rec.at[r, "Y_t"]), float(rec.at[r, "Z_t"]), 0, 0, root))
             continue
@@ -483,11 +483,11 @@ OUTSIDE_ARRAY = "outside receiver array - rejected"
 
 def deng_settings(c):
     """[positioning] options for step 10 (all off by default = legacy behaviour):
-    deng_max_receivers  – > 0: solve each transmission with only its N earliest-arriving receivers (fewer receiver
+    deng_max_receivers  â€“ > 0: solve each transmission with only its N earliest-arriving receivers (fewer receiver
                           combinations; 20 receivers give up to 4,845 per ping, 8 give 70)
-    deng_keep_deep      – with the cap, if none of the N heard first is deep, swap the Nth for the earliest deep
+    deng_keep_deep      â€“ with the cap, if none of the N heard first is deep, swap the Nth for the earliest deep
                           receiver that heard the ping (default true; shallow-only sets give poor Z)
-    deng_hull_filter    – reject solutions more than deng_hull_margin_m (XY) outside the 3D receiver hull
+    deng_hull_filter    â€“ reject solutions more than deng_hull_margin_m (XY) outside the 3D receiver hull
                           (comment OUTSIDE_ARRAY; poor-geometry extrapolations)"""
     p = c._positioning
     return {"max_receivers": int(p.get("deng_max_receivers", 0) or 0),
@@ -543,7 +543,7 @@ def positions_run(c):
         hull_eq = ConvexHull(rec.loc[c.receivers_3d, ["X_t", "Y_t"]].astype(float).to_numpy()).equations
     notes = {"settings": s}
     for tag in c.tags:
-        pos = jsats3d.position(tag, c.receivers_3d, str(c.db), str(out), str(c.work / "figures"))
+        pos = jsats3d.position(tag, c.receivers_3d, str(c.db), str(out), str(c.work / "figures"), time_bans=c._time_bans)
         if pos.tag_data.empty:
             raise RuntimeError("check failed: no filtered detections for %s" % tag)
         note = {}
@@ -592,9 +592,9 @@ def bathymetry_check_run(c):
     """Step 11b: apply bathymetry-based water column filtering to position solutions.
 
     Reads [ats_2025_pipeline] bathymetry settings:
-        bathy_path          – path to bathymetry XYZ/CSV/GeoTIFF
-        bathy_input_crs     – CRS of the input file (default EPSG:26910)
-        water_column        – if true and no bathy data, apply WSEL-only check
+        bathy_path          â€“ path to bathymetry XYZ/CSV/GeoTIFF
+        bathy_input_crs     â€“ CRS of the input file (default EPSG:26910)
+        water_column        â€“ if true and no bathy data, apply WSEL-only check
     """
     ats = c._ats
     bathy_path = ats.get("bathy_path")
@@ -994,6 +994,16 @@ def build_context(args):
     positioning = run.get("positioning", {})
     ats_settings = run.get("ats_2025_pipeline", {})
     legacy = run.get("legacy", {})
+    # Parse receiver time bans: {receiver: (start_epoch, end_epoch)}
+    time_bans = {}
+    for ban in run.get("receiver_time_bans", []):
+        rec = ban.get("receiver")
+        start_str = ban.get("start")
+        end_str = ban.get("end")
+        if rec and start_str and end_str:
+            start_epoch = pd.Timestamp(start_str).value // 1_000_000_000
+            end_epoch = pd.Timestamp(end_str).value // 1_000_000_000
+            time_bans[rec] = (start_epoch, end_epoch)
     # Merge: new sections take priority, fall back to legacy for backward compat.
     merged_pos = {}
     merged_pos.update(legacy)
@@ -1029,7 +1039,7 @@ def build_context(args):
                            tags=tags, deng=deng, deng_tags=deng_tags,
                            window_start=str(study["synch_time_start"]), window_end=str(study["synch_time_end"]),
                            drag_plots=drag_plots,
-                           _positioning=merged_pos, _ats=merged_ats)
+                           _positioning=merged_pos, _ats=merged_ats, _time_bans=time_bans)
 
 
 def init_whatif(source, target, swaps):
