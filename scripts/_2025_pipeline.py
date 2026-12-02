@@ -74,8 +74,13 @@ except ImportError:
 # Configuration knobs (also overridable in [ats_2025_pipeline] TOML section)
 DENG_WORKERS = 16          # parallel Deng workers (0 = serial, auto-detects cpu count if >0)
 DENG_MIN_FREE_GB = 15.0    # [ats_2025_pipeline] deng_min_free_gb: start a Deng tag only with this much memory available
+DENG_MIN_FREE_DISK_GB = 10.0  # deng_min_free_disk_gb: start a tag only with this much free disk (otherwise wait)
+DENG_MEMORY_KILL_GB = 0.1  # deng_memory_kill_gb: below this available memory, stop the largest-memory tag (requeued)
+DENG_DISK_KILL_GB = 2.0    # deng_disk_kill_gb: below this free disk, stop the tag with the most output (requeued)
+DENG_TAG_SIZE_LIMIT_GB = 10.0  # deng_tag_size_limit_gb: defer tags whose CSVs pass this to a second pass (0 = off)
+DENG_MAX_ATTEMPTS = 3      # deng_max_attempts: memory/disk stops before a tag is reported failed
 DENG_START_SPACING_S = 10  # pause after starting a tag so its memory shows before the next check
-DENG_TAG_TIMEOUT_S = 3600  # one tag running longer than this stops step 10
+DENG_DONE_FOLDER = "positions_done"  # per-tag markers: step 10 resumes, skipping tags an earlier run finished
 POST_DENGBATCH = 50        # fish per batch for pre-median / DBSCAN / export
 GPU_ENABLED = True         # global on/off; individual features check their own availability
 
@@ -150,6 +155,28 @@ def _deng_worker(db_path, tag, receivers_3d, out_folder, figures_folder, time_ba
 
 def table_names(db):
     return set(lp.query(db, "select name from sqlite_master where type = 'table'").name)
+
+
+def _deng_process(args, result_path):
+    """Process entry for one tag: run _deng_worker and leave its summary for the scheduler in result_path."""
+    result = _deng_worker(*args)
+    Path(result_path).write_text(json.dumps(result, default=str))
+
+
+def process_rss_gb(pid):
+    """Resident memory of one process in GB (0 if unknown)."""
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024 ** 2
+    except OSError:
+        pass
+    try:
+        import psutil
+        return psutil.Process(pid).memory_info().rss / 1024 ** 3
+    except Exception:
+        return 0.0
 
 
 def available_memory_gb():
@@ -268,7 +295,7 @@ def _invalidate_clock_outputs(c):
         con.execute("drop table if exists %s" % table)
     con.commit()
     con.close()
-    for folder in ("positions", "positions_2d"):
+    for folder in ("positions", "positions_done", "positions_2d"):
         shutil.rmtree(c.work / folder, ignore_errors=True)
     for line in DRAG_LINES:
         (c.review / ("%s_positions.png" % line.replace("-", ""))).unlink(missing_ok=True)
@@ -439,7 +466,7 @@ def adopt_deep_run(c):
         con.execute("drop table if exists %s" % t)
     con.commit()
     con.close()
-    for folder in ("positions", "positions_2d"):
+    for folder in ("positions", "positions_done", "positions_2d"):
         shutil.rmtree(c.work / folder, ignore_errors=True)
     for line in DRAG_LINES:
         png = c.review / ("%s_positions.png" % line.replace("-", ""))
@@ -467,7 +494,7 @@ def deep_clocks_run(c):
                *["drop table if exists %s" % table for table in lp.DERIVED_TABLES],
                "drop table if exists tblPositions_Deng", "drop table if exists tblPositions_Deng2D",
                "drop table if exists tblPositions_DengDBSCAN")
-    for folder in ("positions", "positions_2d"):
+    for folder in ("positions", "positions_done", "positions_2d"):
         shutil.rmtree(c.work / folder, ignore_errors=True)
     for line in DRAG_LINES:
         (c.review / ("%s_positions.png" % line.replace("-", ""))).unlink(missing_ok=True)
@@ -560,6 +587,7 @@ def fish_multipath_run(c):
     """Step 8: legacy pulse-rate enumeration and primary ranking, then a distinct ATS timing classifier."""
     lp.ensure_progress(c.db)
     lp.execute(c.db, "delete from %s where Tag_ID = '__ats_fish_two_stage__'" % lp.PROGRESS_TABLE)
+    shutil.rmtree(c.work / DENG_DONE_FOLDER, ignore_errors=True)  # new detections: no step-10 tag can be resumed
     index_fish_tables(c.db)
     notes = {}
     for tag in c.tags:
@@ -681,6 +709,47 @@ def reject_outside_hull(out, tag, hull_eq, margin_m):
     return rejected
 
 
+def deng_signature(c, settings, n_detections):
+    """What one tag's step-10 result depends on; a resume marker is only trusted while this is unchanged."""
+    return json.loads(json.dumps({"receivers_3d": list(c.receivers_3d), "time_bans": c._time_bans,
+                                  "settings": settings, "n_detections": int(n_detections)}))
+
+
+def mark_deng_done(c, tag, signature, result, outside_array=None):
+    """Record a finished tag (worker errors are not recorded, so they are retried on the next run)."""
+    if "error" in result:
+        return
+    folder = c.work / DENG_DONE_FOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ("%s.json" % tag)).write_text(json.dumps(
+        {"signature": signature, "result": result, "outside_array": outside_array}, default=str))
+
+
+def resume_deng(c, out, signatures):
+    """Tags an earlier, interrupted step 10 finished with the same inputs ({tag: marker}). Every other solution CSV
+    in the positions folder (partial or stale) and every stale marker is deleted, so step 11 loads only finished
+    tags of this tag list."""
+    folder = c.work / DENG_DONE_FOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    done = {}
+    for marker in folder.glob("*.json"):
+        tag = marker.stem
+        try:
+            m = json.loads(marker.read_text())
+        except ValueError:
+            m = None
+        files_ok = m is not None and (m["result"].get("none") or
+                                      all((out / ("%s_solution%s.csv" % (tag, r))).exists() for r in "AB"))
+        if tag in signatures and m is not None and m.get("signature") == signatures[tag] and files_ok:
+            done[tag] = m
+        else:
+            marker.unlink()
+    for f in out.glob("*.csv"):
+        if f.name.rsplit("_solution", 1)[0] not in done:
+            f.unlink()
+    return done
+
+
 def positions_run(c):
     """Step 10: Deng for each fish tag with the configured 3D receivers (roots A and B written per tag).
     
@@ -689,7 +758,8 @@ def positions_run(c):
     """
     import multiprocessing as _mp
     
-    out = Path(lp.fresh_folder(c.work / "positions"))
+    out = c.work / "positions"
+    out.mkdir(parents=True, exist_ok=True)
     s = deng_settings(c)
     print("DENG options: %s" % s, flush=True)
     hull_eq = None
@@ -703,49 +773,112 @@ def positions_run(c):
     tb_json = _json.dumps(c._time_bans)
     
     notes = {"settings": s, "parallel": _PARALLEL_DENGG, "workers": DENG_WORKERS}
+    sizes = lp.query(c.db, "select Tag_ID, count(*) n from tblDetectionFilterSecondary group by Tag_ID")
+    sizes = dict(zip(sizes.Tag_ID.astype(str), sizes.n))
+    signatures = {tag: deng_signature(c, s, sizes.get(tag, 0)) for tag in c.tags}
+    resumed = resume_deng(c, out, signatures)
+    if resumed:
+        print("DENG: resuming, %d of %d tags already done by an earlier run (kept); %d to go"
+              % (len(resumed), len(c.tags), len(c.tags) - len(resumed)), flush=True)
     
     if _PARALLEL_DENGG and len(c.tags) > 1:
         # ---- Parallel Deng: 16 workers, each processes one fish ----
         n = len(c.tags)
         print("DENG: parallel mode, %d workers, %d tags" % (DENG_WORKERS, n), flush=True)
         
-        # Submit the largest tags first so one long tag does not start last and run alone after the others finish.
-        # A tag only starts while the machine has at least deng_min_free_gb available (shared machine: other users'
-        # jobs count too); otherwise it waits for a running tag to finish or memory to free up.
-        sizes = lp.query(c.db, "select Tag_ID, count(*) n from tblDetectionFilterSecondary group by Tag_ID")
-        sizes = dict(zip(sizes.Tag_ID.astype(str), sizes.n))
-        queue = sorted(c.tags, key=lambda t: -sizes.get(t, 0))
-        min_free_gb = DENG_MIN_FREE_GB
+        # One process per tag, so a single tag can be stopped. Pass 1 runs the smallest tags first; a tag whose
+        # solution CSVs grow past deng_tag_size_limit_gb is stopped and deferred to pass 2, which runs the deferred
+        # (large) tags with no size limit once everything else is done. A tag only starts with >= deng_min_free_gb
+        # memory and >= deng_min_free_disk_gb disk available (otherwise starts wait; nothing is stopped). While tags
+        # run, a watchdog stops the tag using the most memory if available memory falls below deng_memory_kill_gb
+        # (requeued at the back), and the tag with the largest output if free disk falls below deng_disk_kill_gb.
+        # A stopped tag's partial CSVs are deleted; after deng_max_attempts memory/disk stops it is reported failed.
+        results = {tag: m["result"] for tag, m in resumed.items()}
+        queue = sorted([t for t in c.tags if t not in resumed], key=lambda t: sizes.get(t, 0))
         if available_memory_gb() is None:
-            print("DENG: available memory unknown on this machine; memory guard off", flush=True)
+            print("DENG: available memory unknown on this machine; memory guards off", flush=True)
         else:
-            print("DENG: a tag starts only with >= %.0f GB memory available" % min_free_gb, flush=True)
+            print("DENG: a tag starts only with >= %.0f GB memory and >= %.0f GB disk free; tags over %g GB of "
+                  "output are deferred to a second pass" % (DENG_MIN_FREE_GB, DENG_MIN_FREE_DISK_GB,
+                                                            DENG_TAG_SIZE_LIMIT_GB), flush=True)
+        result_dir = Path(lp.fresh_folder(c.work / "positions_results"))
         ctx = _mp.get_context("spawn")
-        pool = ctx.Pool(processes=DENG_WORKERS, maxtasksperchild=1)
-        running, results = {}, {}
+        running, deferred, attempts = {}, [], {}
+        size_limit_bytes = DENG_TAG_SIZE_LIMIT_GB * 1024 ** 3 if DENG_TAG_SIZE_LIMIT_GB > 0 else None
         last_wait_note = 0.0
-        while queue or running:
-            for tag in [t for t, (job, _) in running.items() if job.ready()]:
-                results[tag] = running.pop(tag)[0].get()
-            for tag, (_, started) in running.items():
-                if time.time() - started > DENG_TAG_TIMEOUT_S:
-                    pool.terminate()
-                    raise TimeoutError("DENG: tag %s still running after %d s" % (tag, DENG_TAG_TIMEOUT_S))
-            while queue and len(running) < DENG_WORKERS:
-                free_gb = available_memory_gb()
-                if free_gb is not None and free_gb < min_free_gb:
-                    if time.time() - last_wait_note > 300:
-                        print("DENG: waiting for memory (%.1f GB available, need %.0f); %d running, %d queued"
-                              % (free_gb, min_free_gb, len(running), len(queue)), flush=True)
-                        last_wait_note = time.time()
-                    break
-                tag = queue.pop(0)
-                running[tag] = (pool.apply_async(_deng_worker, (
-                    str(c.db), tag, c.receivers_3d, str(out),
-                    str(c.work / "figures"), tb_json)), time.time())
-                if free_gb is not None:
-                    time.sleep(DENG_START_SPACING_S)  # let the new worker load its fish before reading memory again
-            time.sleep(2)
+        n_todo, n_done = len(queue), 0
+
+        def tag_bytes(tag):
+            return sum(f.stat().st_size for f in (out / ("%s_solution%s.csv" % (tag, r)) for r in "AB") if f.exists())
+
+        def stop(tag, reason, requeue_to, counts=True):
+            proc = running.pop(tag)
+            proc.kill()
+            proc.join()
+            for r in "AB":
+                (out / ("%s_solution%s.csv" % (tag, r))).unlink(missing_ok=True)
+            if counts:
+                attempts[tag] = attempts.get(tag, 0) + 1
+            if attempts.get(tag, 0) >= DENG_MAX_ATTEMPTS:
+                results[tag] = {"tag": tag, "error": "stopped %d times (last: %s)" % (attempts[tag], reason)}
+                print("DENG: %s stopped (%s); giving up after %d attempts" % (tag, reason, attempts[tag]), flush=True)
+            else:
+                requeue_to.append(tag)
+                print("DENG: %s stopped (%s); moved to the back" % (tag, reason), flush=True)
+
+        try:
+            while queue or running or deferred:
+                if not queue and not running:
+                    queue = sorted(deferred, key=lambda t: -sizes.get(t, 0))
+                    deferred, size_limit_bytes = [], None
+                    print("DENG: second pass, %d large tag(s) with no size limit: %s" % (len(queue), queue), flush=True)
+                for tag, proc in list(running.items()):
+                    if not proc.is_alive():
+                        proc.join()
+                        running.pop(tag)
+                        rp = result_dir / ("%s.json" % tag)
+                        results[tag] = (json.loads(rp.read_text()) if rp.exists() else
+                                        {"tag": tag, "error": "worker exited with code %s" % proc.exitcode})
+                        mark_deng_done(c, tag, signatures[tag], results[tag])
+                        n_done += 1
+                        print("DENG: %s done (%d/%d this run, %s s)%s" % (
+                            tag, n_done, n_todo, results[tag].get("seconds", "?"),
+                            "  ERROR: %s" % results[tag]["error"] if "error" in results[tag] else ""), flush=True)
+                mem = available_memory_gb()
+                if mem is not None and mem < DENG_MEMORY_KILL_GB and running:
+                    stop(max(running, key=lambda t: process_rss_gb(running[t].pid)),
+                         "memory: %.2f GB available" % mem, queue)
+                disk = shutil.disk_usage(out).free / 1024 ** 3
+                if disk < DENG_DISK_KILL_GB and running:
+                    stop(max(running, key=tag_bytes), "disk: %.1f GB free" % disk,
+                         deferred if size_limit_bytes else queue)
+                if size_limit_bytes:
+                    for tag in [t for t in running if tag_bytes(t) > size_limit_bytes]:
+                        stop(tag, "output over %g GB" % DENG_TAG_SIZE_LIMIT_GB, deferred, counts=False)
+                while queue and len(running) < DENG_WORKERS:
+                    mem = available_memory_gb()
+                    disk = shutil.disk_usage(out).free / 1024 ** 3
+                    if (mem is not None and mem < DENG_MIN_FREE_GB) or disk < DENG_MIN_FREE_DISK_GB:
+                        if time.time() - last_wait_note > 300:
+                            print("DENG: waiting to start (%s GB memory, %.1f GB disk free); %d running, %d queued, "
+                                  "%d deferred" % ("%.1f" % mem if mem is not None else "?", disk, len(running),
+                                                   len(queue), len(deferred)), flush=True)
+                            last_wait_note = time.time()
+                        break
+                    tag = queue.pop(0)
+                    (result_dir / ("%s.json" % tag)).unlink(missing_ok=True)
+                    proc = ctx.Process(target=_deng_process, daemon=True, args=(
+                        (str(c.db), tag, c.receivers_3d, str(out), str(c.work / "figures"), tb_json),
+                        str(result_dir / ("%s.json" % tag))))
+                    proc.start()
+                    running[tag] = proc
+                    if mem is not None:
+                        time.sleep(DENG_START_SPACING_S)  # let the new worker load its fish before reading memory again
+                time.sleep(2)
+        finally:
+            for proc in running.values():
+                proc.kill()
+        shutil.rmtree(result_dir, ignore_errors=True)
         
         # Collect results in tag order
         errors = []
@@ -761,9 +894,6 @@ def positions_run(c):
                               "deng_s": res["seconds"]}
                 if res["A_found"] == 0 and res["B_found"] == 0:
                     zero_sol.append((tag, res))
-        
-        pool.close()
-        pool.join()
         
         # Print diagnostics for zero-solution tags
         if zero_sol:
@@ -788,15 +918,21 @@ def positions_run(c):
         if not any(out.glob("*.csv")):
             raise RuntimeError("check failed: Deng wrote no position files")
         
-        # Apply hull filter to successfully positioned tags
+        # Apply hull filter to successfully positioned tags (resumed tags already filtered by the earlier run keep it)
         if hull_eq is not None:
             for tag in c.tags:
                 if tag in notes:
-                    notes[tag]["outside_array"] = reject_outside_hull(out, tag, hull_eq, s["hull_margin_m"])
+                    prev = resumed.get(tag, {}).get("outside_array")
+                    notes[tag]["outside_array"] = (prev if prev is not None else
+                                                   reject_outside_hull(out, tag, hull_eq, s["hull_margin_m"]))
+                    mark_deng_done(c, tag, signatures[tag], results[tag], notes[tag]["outside_array"])
     else:
         # ---- Serial Deng (original path) ----
         print("DENG: serial mode", flush=True)
         for tag in c.tags:
+            if tag in resumed:
+                notes[tag] = resumed[tag]["result"]
+                continue
             pos = jsats3d.position(tag, c.receivers_3d, str(c.db), str(out),
                                    str(c.work / "figures"), time_bans=c._time_bans)
             if pos.tag_data.empty:
@@ -814,6 +950,7 @@ def positions_run(c):
                 note["outside_array"] = reject_outside_hull(out, tag, hull_eq, s["hull_margin_m"])
             print("DENG %s: %s" % (tag, note), flush=True)
             notes[tag] = note
+            mark_deng_done(c, tag, signatures[tag], note, note.get("outside_array"))
     
     if not any(out.glob("*.csv")):
         raise RuntimeError("check failed: Deng wrote no position files")
@@ -1307,8 +1444,14 @@ def build_context(args):
     
     # Parse GPU/parallel config from [ats_2025_pipeline] TOML section
     global DENG_WORKERS, POST_DENGBATCH, GPU_ENABLED, _PARALLEL_DENGG, _GPU_PREMEDIAN, _GPU_DBSSCAN, DENG_MIN_FREE_GB
+    global DENG_MIN_FREE_DISK_GB, DENG_MEMORY_KILL_GB, DENG_DISK_KILL_GB, DENG_TAG_SIZE_LIMIT_GB, DENG_MAX_ATTEMPTS
     DENG_WORKERS = int(merged_ats.get("deng_workers", DENG_WORKERS))
     DENG_MIN_FREE_GB = float(merged_ats.get("deng_min_free_gb", DENG_MIN_FREE_GB))
+    DENG_MIN_FREE_DISK_GB = float(merged_ats.get("deng_min_free_disk_gb", DENG_MIN_FREE_DISK_GB))
+    DENG_MEMORY_KILL_GB = float(merged_ats.get("deng_memory_kill_gb", DENG_MEMORY_KILL_GB))
+    DENG_DISK_KILL_GB = float(merged_ats.get("deng_disk_kill_gb", DENG_DISK_KILL_GB))
+    DENG_TAG_SIZE_LIMIT_GB = float(merged_ats.get("deng_tag_size_limit_gb", DENG_TAG_SIZE_LIMIT_GB))
+    DENG_MAX_ATTEMPTS = int(merged_ats.get("deng_max_attempts", DENG_MAX_ATTEMPTS))
     POST_DENGBATCH = int(merged_ats.get("post_deng_batch", POST_DENGBATCH))
     GPU_ENABLED = bool(merged_ats.get("gpu_enabled", GPU_ENABLED))
     # Re-detect with config overrides
