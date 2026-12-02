@@ -18,9 +18,10 @@ Products (under output/pm_figures_2026-10-22/example_fish/):
     fish_positions.csv     ONE client CSV for all tags (Output_Columns.xlsx): one row per transmission heard after
                            multipath filtering; consensus position or blank when not positioned (n_solutions = 0)
     fish_qc.csv            per-tag summary: span, max speed, >3 m/s jump flags
-    spatial_sd_grid.csv    1 m grid of the median per-transmission SD (x, y, z, horizontal) within 5 m; blank < 5 fixes
+    spatial_sd_grid.csv    1 m grid of the median per-transmission SD (x, y, z) within 5 m, with lon/lat; blank < 5 fixes
     spatial_sd_summary.csv SD percentiles per axis, all / inside / outside the receiver hull
-    spatial_sd_<x|y|z|h>[_contour].png   SD maps (pixel and contoured)
+    spatial_sd_<x|y|z>.png SD maps: all fixes (step-10 hull filter off), set colour scale ([figures] sd_color_max_m)
+    spatial_sd_<x|y|z|n_fixes>.tif (+ .tfw, .prj)   the same grid as WGS84 lon/lat rasters for GIS
 
 All figures show the 20 receivers (ZOI01-11, CFD01-09) as small gray x marks with
 labels -- the client's spatial reference for the array layout.
@@ -105,10 +106,15 @@ def iso_utc(t):
 # multipath filtering. Epochs without a consensus position (solver failed, too few receivers, or rejected by the
 # plausibility gate / receiver-set consensus) keep blank x/y/z/std and n_solutions = 0, so a fish that is heard but
 # not positioned is not mistaken for one that left. Appended after the 11 columns: n_receivers (distinct receivers
-# that heard the transmission) and status (positioned, or why not).
+# that heard the transmission), status (positioned, or why not) and clock_correction (segmented clock DBSCAN only:
+# the least reliable clock correction among the transmission's detections -- normal = between beacon hearings in
+# one clock segment, jump_gap = segment end value held to the midpoint of a clock jump, extrapolated = outside
+# beacon coverage (nearest correction borrowed); blank when the run did not use segmented clocks). Positions are
+# never interpolated; jump_gap / extrapolated rows are transmissions the segmented method keeps.
 OUTPUT_FILE = "fish_positions.csv"
 OUTPUT_COLUMNS = ["AT_code", "datetime_utc", "x_m", "y_m", "z_m", "x_std", "y_std", "z_std", "n_solutions",
-                  "in_2Dconvexhull", "in_3Dconvexhull", "n_receivers", "status"]
+                  "in_2Dconvexhull", "in_3Dconvexhull", "n_receivers", "status", "clock_correction"]
+CLOCK_CORRECTION_KINDS = ("normal", "jump_gap", "extrapolated")  # least to most reliant on held/borrowed values
 # status of each row; the four non-positioned reasons are checked in this order
 STATUS_POSITIONED = "positioned"
 STATUS_FEW = "too few receivers"          # < 4 of the positioning receivers heard it (3D Deng needs 4)
@@ -127,9 +133,14 @@ def write_fish_positions(con, out, tags, consensus, floor_m):
         raise ValueError("tblStudyParameters.UTC_Conv is empty: cannot write datetime_utc as true UTC")
     shift_s = -float(conv.iloc[0]) * 3600.0          # UTC_Conv = -7 (PDT) -> UTC = study time + 7 h
     tags_sql = ",".join("'%s'" % t for t in tags)
-    det = pd.read_sql("select Tag_ID, transNo, min(seconds_fix) t_first, count(distinct Rec_ID) n_receivers "
+    has_kind = "clock_correction" in {r[1] for r in con.execute("pragma table_info(tblDetectionFilterSecondary)")}
+    kind_sql = (", max(case clock_correction %s end) kind_rank" % " ".join(
+        "when '%s' then %d" % (k, i) for i, k in enumerate(CLOCK_CORRECTION_KINDS))) if has_kind else ""
+    det = pd.read_sql("select Tag_ID, transNo, min(seconds_fix) t_first, count(distinct Rec_ID) n_receivers%s "
                       "from tblDetectionFilterSecondary "
-                      "where Tag_ID in (%s) and transNo is not null group by Tag_ID, transNo" % tags_sql, con)
+                      "where Tag_ID in (%s) and transNo is not null group by Tag_ID, transNo" % (kind_sql, tags_sql), con)
+    if not has_kind:
+        det["kind_rank"] = np.nan
     # Hulls of the receivers the solver actually used (any r0-r3 in tblPositions_Deng).
     used = pd.read_sql("select distinct r0 r from tblPositions_Deng union select distinct r1 from tblPositions_Deng "
                        "union select distinct r2 from tblPositions_Deng union select distinct r3 from tblPositions_Deng",
@@ -153,7 +164,7 @@ def write_fish_positions(con, out, tags, consensus, floor_m):
     hull3 = Delaunay(rec[["X_t", "Y_t", "Z_t"]].astype(float).to_numpy())
     frames = []
     for tag in tags:
-        d = det[det.Tag_ID == tag][["transNo", "t_first", "n_receivers", "n3d", "n_found", "n_wet"]].copy()
+        d = det[det.Tag_ID == tag][["transNo", "t_first", "n_receivers", "n3d", "n_found", "n_wet", "kind_rank"]].copy()
         g = consensus.get(tag)
         cols = ["transNo", "t0", "x", "y", "z", "x_std", "y_std", "z_std", "n_combinations"]
         g = g[cols].copy() if g is not None and len(g) else pd.DataFrame(columns=cols)
@@ -183,7 +194,11 @@ def write_fish_positions(con, out, tags, consensus, floor_m):
             "n_solutions": m.n_combinations.fillna(0).astype(int),
             "in_2Dconvexhull": in2, "in_3Dconvexhull": in3,
             "n_receivers": m.n_receivers.astype(int), "status": status,
+            "clock_correction": pd.to_numeric(m.kind_rank, errors="coerce").map(dict(enumerate(CLOCK_CORRECTION_KINDS))),
             "_t": t}))
+        kinds = pd.Series(frames[-1].clock_correction[pos.to_numpy()]).value_counts()
+        if len(kinds):
+            print("  %s positioned by clock correction: %s" % (tag, ", ".join("%s %d" % kv for kv in kinds.items())))
         print("  %s: %d epochs heard, %d positioned; %s" % (tag, len(m), int(pos.sum()),
               ", ".join("%s %d" % (k, v) for k, v in pd.Series(status).value_counts().items() if k != STATUS_POSITIONED)))
     table = pd.concat(frames, ignore_index=True).sort_values(["AT_code", "_t"]).drop(columns="_t")
@@ -194,57 +209,120 @@ def write_fish_positions(con, out, tags, consensus, floor_m):
 
 
 # Spatial SD map (2026-11-19 request: SD over the area as an approximation of the spatial error rate).
-# SD = per-transmission spread of the agreeing Deng solutions (x_std/y_std/z_std in OUTPUT_FILE), i.e. the precision
-# of each fix. Gridded at SD_GRID_M: each node takes the median SD of the positioned fixes within SD_RADIUS_M (moving
-# window); nodes with fewer than SD_MIN_POINTS fixes in reach stay blank (no values invented outside data coverage).
+# SD = per-transmission spread of the agreeing Deng solutions (x_std/y_std/z_std), i.e. the precision of each fix.
+# Gridded at SD_GRID_M: each node takes the median SD of the fixes within SD_RADIUS_M (moving window); nodes with
+# fewer than SD_MIN_POINTS fixes in reach stay blank (no values invented outside data coverage).
+# 2026-12-01 markups: the SD products use ALL fixes, including those the step-10 hull filter rejected (Sean wants all
+# the data); the maps keep the axis limits of the hull-filtered fixes and a set colour scale, so far-out nodes
+# saturate instead of stretching it. X, Y and Z only (horizontal SD can be derived from the rasters). The rasters
+# (GeoTIFF + .tfw world file + .prj) are in WGS84 longitude/latitude for GIS.
 SD_GRID_M = 1.0
 SD_RADIUS_M = 5.0
 SD_MIN_POINTS = 5
-SD_AXES = (("x", "x_std", "X"), ("y", "y_std", "Y"), ("z", "z_std", "Z"), ("h", "h_std", "horizontal"))
+SD_AXES = (("x", "x_std", "X"), ("y", "y_std", "Y"), ("z", "z_std", "Z"))
+HULL_REJECTED = "outside receiver array - rejected"  # _2025_pipeline.OUTSIDE_ARRAY (step 10 hull filter)
+RECEIVER_CRS = "EPSG:26910"  # tblReceiver easting/northing: NAD83 / UTM zone 10N (bathymetry inputs use the same)
 
 
-def write_spatial_sd(table, out, rec, hull_ids):
-    """spatial_sd_grid.csv, spatial_sd_summary.csv and SD maps (pixel + contour) for X, Y, Z and horizontal."""
-    from scipy.spatial import cKDTree, ConvexHull
-    p = table[table.x_m.notna()].copy()
+def sd_extent(xy):
+    """Map/grid extent: 1st-99th percentile of the fixes plus the moving window (far outliers do not inflate it)."""
+    return (np.floor(np.percentile(xy, 1, axis=0) - SD_RADIUS_M),
+            np.ceil(np.percentile(xy, 99, axis=0) + SD_RADIUS_M))
+
+
+def sd_window_medians(fix_xy, fix_vals, nodes):
+    """Median SD per axis of the fixes within SD_RADIUS_M of each node; NaN with fewer than SD_MIN_POINTS."""
+    from scipy.spatial import cKDTree
+    hits = cKDTree(fix_xy).query_ball_point(nodes, r=SD_RADIUS_M)
+    n = np.array([len(h) for h in hits])
+    med = {key: np.full(len(nodes), np.nan) for key in fix_vals}
+    p90 = {key: np.full(len(nodes), np.nan) for key in fix_vals}
+    for i in np.flatnonzero(n >= SD_MIN_POINTS):
+        for key, v in fix_vals.items():
+            med[key][i], p90[key][i] = np.median(v[hits[i]]), np.percentile(v[hits[i]], 90)
+    return n, med, p90
+
+
+def write_sd_rasters(out, fix_xy, fix_vals, extent, offset, crs=RECEIVER_CRS):
+    """spatial_sd_<x|y|z>.tif and spatial_sd_n_fixes.tif on a regular WGS84 lon/lat grid (~SD_GRID_M cells): each
+    cell centre is projected back to local X/Y and takes the same moving-window median as the map. Float32 TIFF
+    (NaN = no data) with a .tfw world file and a .prj, readable by ArcGIS and QGIS without GDAL here."""
+    from PIL import Image
+    from pyproj import CRS, Transformer
+    to_ll = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    to_utm = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+    (x0, y0), (x1, y1) = extent
+    e0, n0 = offset
+    lon, lat = to_ll.transform(np.array([x0, x1, x0, x1]) + e0, np.array([y0, y0, y1, y1]) + n0)
+    ce, cn = (x0 + x1) / 2 + e0, (y0 + y1) / 2 + n0
+    clon, clat = to_ll.transform(ce, cn)
+    dlon = abs(to_ll.transform(ce + SD_GRID_M, cn)[0] - clon)
+    dlat = abs(to_ll.transform(ce, cn + SD_GRID_M)[1] - clat)
+    lons = np.arange(min(lon) + dlon / 2, max(lon), dlon)
+    lats = np.arange(max(lat) - dlat / 2, min(lat), -dlat)  # north-up rows
+    LON, LAT = np.meshgrid(lons, lats)
+    E, N = to_utm.transform(LON.ravel(), LAT.ravel())
+    n, med, _ = sd_window_medians(fix_xy, fix_vals, np.column_stack([np.asarray(E) - e0, np.asarray(N) - n0]))
+    layers = {key: med[key] for key in fix_vals}
+    layers["n_fixes"] = np.where(n > 0, n, np.nan)
+    wkt = CRS.from_epsg(4326).to_wkt("WKT1_ESRI")
+    for key, values in layers.items():
+        stem = out / ("spatial_sd_%s" % key)
+        Image.fromarray(values.reshape(LON.shape).astype(np.float32)).save(str(stem) + ".tif")
+        (stem.parent / (stem.name + ".tfw")).write_text(
+            "%.12f\n0.0\n0.0\n%.12f\n%.12f\n%.12f\n" % (dlon, -dlat, lons[0], lats[0]))
+        (stem.parent / (stem.name + ".prj")).write_text(wkt)
+    print("spatial SD rasters: %d x %d cells (%.2e deg lon x %.2e deg lat, ~%.0f m), WGS84: %s"
+          % (LON.shape[1], LON.shape[0], dlon, dlat, SD_GRID_M, ", ".join("spatial_sd_%s.tif" % k for k in layers)))
+
+
+def write_spatial_sd(points, out, rec, hull_ids, plot_extent, color_max_m=None):
+    """spatial_sd_grid.csv, spatial_sd_summary.csv, SD maps and WGS84 rasters for X, Y and Z.
+    points: one row per transmission with AT_code, x_m, y_m, x_std, y_std, z_std (all fixes, hull filter off).
+    plot_extent: ((xmin, ymin), (xmax, ymax)) axis limits for the maps. color_max_m: set colour-scale maximum (m) for
+    every axis; default = 95th percentile of the gridded medians inside the receiver hull, per axis."""
+    from scipy.spatial import ConvexHull, Delaunay
+    for stale in list(out.glob("spatial_sd_*_contour.png")) + [out / "spatial_sd_h.png"]:
+        stale.unlink(missing_ok=True)  # products dropped 2026-12-01
+    p = points[points.x_m.notna()].copy()
     if len(p) < SD_MIN_POINTS:
         print("spatial SD: only %d positioned fixes, maps skipped" % len(p))
         return None
-    p["h_std"] = np.hypot(p.x_std, p.y_std)
+    hull_rec = rec.loc[[r for r in hull_ids if r in rec.index]]
+    hull_xy = hull_rec[["X_t", "Y_t"]].astype(float).to_numpy()
+    print("spatial SD receiver hull (%d receivers): %s" % (len(hull_rec), ", ".join(hull_rec.index)))
+    p["in_2Dconvexhull"] = Delaunay(hull_xy).find_simplex(p[["x_m", "y_m"]].to_numpy(float)) >= 0
     xy = p[["x_m", "y_m"]].to_numpy(float)
-    # Grid over the data (1st-99th percentile plus the window), so far outliers do not inflate the map.
-    lo = np.floor(np.percentile(xy, 1, axis=0) - SD_RADIUS_M)
-    hi = np.ceil(np.percentile(xy, 99, axis=0) + SD_RADIUS_M)
+    lo, hi = sd_extent(xy)
     gx = np.arange(lo[0], hi[0] + SD_GRID_M, SD_GRID_M)
     gy = np.arange(lo[1], hi[1] + SD_GRID_M, SD_GRID_M)
     GX, GY = np.meshgrid(gx, gy)
     nodes = np.column_stack([GX.ravel(), GY.ravel()])
-    hits = cKDTree(xy).query_ball_point(nodes, r=SD_RADIUS_M)
-    n = np.array([len(h) for h in hits])
+    vals = {key: p[col].to_numpy(float) for key, col, _ in SD_AXES}
+    n, med, p90 = sd_window_medians(xy, vals, nodes)
     ok = n >= SD_MIN_POINTS
     grid = pd.DataFrame({"x_m": nodes[:, 0], "y_m": nodes[:, 1], "n_fixes": n})
-    vals = {col: p[col].to_numpy(float) for _, col, _ in SD_AXES}
-    for key, col, _ in SD_AXES:
-        med = np.full(len(nodes), np.nan)
-        p90 = np.full(len(nodes), np.nan)
-        for i in np.flatnonzero(ok):
-            v = vals[col][hits[i]]
-            med[i], p90[i] = np.median(v), np.percentile(v, 90)
-        grid["%s_sd_median_m" % key] = np.round(med, 3)
-        grid["%s_sd_p90_m" % key] = np.round(p90, 3)
-    hull_rec = rec.loc[[r for r in hull_ids if r in rec.index]]
-    hull_xy = hull_rec[["X_t", "Y_t"]].astype(float).to_numpy()
-    from scipy.spatial import Delaunay
+    for key, _, _ in SD_AXES:
+        grid["%s_sd_median_m" % key] = np.round(med[key], 3)
+        grid["%s_sd_p90_m" % key] = np.round(p90[key], 3)
     grid["in_2Dconvexhull"] = Delaunay(hull_xy).find_simplex(nodes) >= 0
+    offset = None
     if {"easting", "northing"} <= set(rec.columns):
-        grid["easting_m"] = (grid.x_m + float((rec.easting.astype(float) - rec.X_t.astype(float)).median())).round(3)
-        grid["northing_m"] = (grid.y_m + float((rec.northing.astype(float) - rec.Y_t.astype(float)).median())).round(3)
+        offset = (float((rec.easting.astype(float) - rec.X_t.astype(float)).median()),
+                  float((rec.northing.astype(float) - rec.Y_t.astype(float)).median()))
+        grid["easting_m"] = (grid.x_m + offset[0]).round(3)
+        grid["northing_m"] = (grid.y_m + offset[1]).round(3)
+        from pyproj import Transformer
+        lon, lat = Transformer.from_crs(RECEIVER_CRS, "EPSG:4326", always_xy=True).transform(
+            grid.easting_m.to_numpy(), grid.northing_m.to_numpy())
+        grid["longitude"], grid["latitude"] = np.round(lon, 8), np.round(lat, 8)
+    inside_node = grid.in_2Dconvexhull.to_numpy()
     grid = grid[ok].reset_index(drop=True)
     grid.to_csv(out / "spatial_sd_grid.csv", index=False)
     # Fix-level summary inside / outside the 2D receiver hull.
     rows = []
-    for name, sel in (("all", p.index), ("inside hull", p.index[p.in_2Dconvexhull == True]),  # noqa: E712
-                      ("outside hull", p.index[p.in_2Dconvexhull == False])):  # noqa: E712
+    for name, sel in (("all", p.index), ("inside hull", p.index[p.in_2Dconvexhull]),
+                      ("outside hull", p.index[~p.in_2Dconvexhull])):
         for key, col, label in SD_AXES:
             v = p.loc[sel, col].dropna()
             rows.append({"region": name, "axis": label, "n_fixes": len(v),
@@ -253,45 +331,43 @@ def write_spatial_sd(table, out, rec, hull_ids):
                          "p90_m": round(float(v.quantile(.9)), 3) if len(v) else np.nan,
                          "p95_m": round(float(v.quantile(.95)), 3) if len(v) else np.nan})
     pd.DataFrame(rows).to_csv(out / "spatial_sd_summary.csv", index=False)
-    # Maps: shared colour cap per axis = 95th percentile of the gridded medians (stated on the colour bar).
     hull_poly = hull_xy[ConvexHull(hull_xy).vertices]
     hull_poly = np.vstack([hull_poly, hull_poly[:1]])
+    (px0, py0), (px1, py1) = plot_extent
     for key, col, label in SD_AXES:
-        zvals = np.full(len(nodes), np.nan)
-        zvals[ok] = grid["%s_sd_median_m" % key].to_numpy()
-        Z = zvals.reshape(GX.shape)
-        cap = float(np.nanpercentile(Z, 95))
-        inside = float(p.loc[p.in_2Dconvexhull == True, col].median())  # noqa: E712
-        for kind in ("pixel", "contour"):
-            fig, ax = plt.subplots(figsize=(9.5, 8))
-            if kind == "pixel":
-                im = ax.pcolormesh(GX, GY, np.ma.masked_invalid(Z), cmap="viridis", vmin=0, vmax=cap, shading="auto")
-            else:
-                levels = np.linspace(0, cap, 13)
-                im = ax.contourf(GX, GY, np.clip(np.ma.masked_invalid(Z), 0, cap), levels=levels, cmap="viridis")
-            cb = fig.colorbar(im, ax=ax, extend="max")
-            cb.set_label("%s SD of agreeing solutions (m), median within %.0f m; colour capped at %.1f m"
-                         % (label, SD_RADIUS_M, cap), fontsize=9)
-            ax.plot(hull_poly[:, 0], hull_poly[:, 1], "w--", lw=1.2, label="receiver hull (positioning receivers)")
-            for rid, row in rec.iterrows():
-                used = rid in hull_ids
-                ax.plot(row.X_t, row.Y_t, "^", color="red" if used else "0.4", markersize=7 if used else 5,
-                        markeredgecolor="k", markeredgewidth=0.5)
-                ax.annotate(rid, (row.X_t + 1.5, row.Y_t + 1.5), fontsize=7, color="k" if used else "0.4")
-            ax.set_aspect("equal")
-            ax.set_facecolor("0.92")
-            ax.set_xlabel("X (m)")
-            ax.set_ylabel("Y (m)")
-            ax.set_title("Positioning SD, %s: median %.2f m (inside hull %.2f m), %d fixes, %d tags\n"
-                         "%.0f m grid; blank = fewer than %d fixes within %.0f m%s"
-                         % (label, float(p[col].median()), inside, len(p), p.AT_code.nunique(), SD_GRID_M,
-                            SD_MIN_POINTS, SD_RADIUS_M, "" if kind == "pixel" else "; contoured"), fontsize=10)
-            ax.legend(loc="lower left", fontsize=8)
-            fig.savefig(out / ("spatial_sd_%s%s.png" % (key, "" if kind == "pixel" else "_contour")), dpi=150,
-                        bbox_inches="tight")
-            plt.close(fig)
-    print("spatial SD: %d grid nodes with data (%.0f m grid, %.0f m window, >= %d fixes); median SD x/y/z %.2f/%.2f/%.2f m"
-          % (len(grid), SD_GRID_M, SD_RADIUS_M, SD_MIN_POINTS, p.x_std.median(), p.y_std.median(), p.z_std.median()))
+        Z = med[key].copy()
+        Z[~ok] = np.nan
+        inside_vals = Z[ok & inside_node]
+        cap = float(color_max_m) if color_max_m else float(np.nanpercentile(inside_vals if len(inside_vals) else Z, 95))
+        fig, ax = plt.subplots(figsize=(9.5, 8))
+        im = ax.pcolormesh(GX, GY, np.ma.masked_invalid(Z.reshape(GX.shape)), cmap="viridis", vmin=0, vmax=cap,
+                           shading="auto")
+        cb = fig.colorbar(im, ax=ax, extend="max")
+        cb.set_label("Standard Deviation (m)", fontweight="bold")
+        ax.plot(hull_poly[:, 0], hull_poly[:, 1], "k--", lw=1.4, label="Receiver Hull")
+        for rid, row in hull_rec.iterrows():  # positioning receivers only (unused ones, e.g. CFD05, are not drawn)
+            ax.plot(row.X_t, row.Y_t, "^", color="red", markersize=7, markeredgecolor="k", markeredgewidth=0.5)
+            ax.annotate(rid, (row.X_t + 1.5, row.Y_t + 1.5), fontsize=7, color="k",
+                        bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor="none", alpha=0.75))
+        ax.set_xlim(px0, px1)
+        ax.set_ylim(py0, py1)
+        ax.set_aspect("equal")
+        ax.set_facecolor("0.92")
+        ax.set_xlabel("X (m)", fontweight="bold")
+        ax.set_ylabel("Y (m)", fontweight="bold")
+        ax.set_title("Position Standard Deviation: %s" % label, fontweight="bold")
+        ax.legend(loc="lower left", fontsize=8)
+        fig.savefig(out / ("spatial_sd_%s.png" % key), dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        print("spatial SD %s: colour scale 0-%.2f m (%s)" % (label, cap, "set in run file" if color_max_m
+                                                          else "95th percentile of gridded medians inside the hull"))
+    if offset is None:
+        print("spatial SD rasters skipped: tblReceiver has no easting/northing")
+    else:
+        write_sd_rasters(out, xy, vals, (lo, hi), offset)
+    print("spatial SD: %d fixes (%d outside the hull), %d grid nodes with data; median SD x/y/z %.2f/%.2f/%.2f m"
+          % (len(p), int((~p.in_2Dconvexhull).sum()), len(grid), p.x_std.median(), p.y_std.median(),
+             p.z_std.median()))
     return grid
 
 
@@ -336,13 +412,24 @@ def main():
     print("per-fish figures: %s" % ", ".join(p for p in FISH_PRODUCTS if p in products))
     con = sqlite3.connect("file:%s?mode=ro" % str(db).replace("\\", "/"), uri=True)
     rec = pd.read_sql("select Rec_ID, X_t, Y_t, Z_t from tblReceiver", con).set_index("Rec_ID")
-    # Root-B solved rows, only the columns the chain uses (full table can be tens of millions of rows).
-    p = pd.read_sql("select Tag_ID, transNo, solution, r0, r1, r2, r3, X, Y, Z, ToA, T01, in_hull "
-                    "from tblPositions_Deng where comment = 'solution found' and solution = 'B'", con)
-    p["t0"] = pd.to_numeric(p.ToA, errors="coerce") - pd.to_numeric(p.T01, errors="coerce")
+    # Root-B solved rows, only the columns the chain uses (full table can be tens of millions of rows). Hull-filter
+    # rejects are loaded too, for the spatial SD products only (all fixes); the tracks and fish_positions.csv keep
+    # 'solution found' rows.
+    p_all = pd.read_sql("select Tag_ID, transNo, solution, r0, r1, r2, r3, X, Y, Z, ToA, T01, in_hull, comment "
+                        "from tblPositions_Deng where comment in ('solution found', ?) and solution = 'B'",
+                        con, params=(HULL_REJECTED,))
+    p_all["t0"] = pd.to_numeric(p_all.ToA, errors="coerce") - pd.to_numeric(p_all.T01, errors="coerce")
     for c in ("X", "Y", "Z", "t0"):
-        p[c] = pd.to_numeric(p[c], errors="coerce")
-    p = p[(p.solution == "B") & p[["X", "Y", "Z", "t0"]].notna().all(axis=1)].copy()
+        p_all[c] = pd.to_numeric(p_all[c], errors="coerce")
+    p_all = p_all[(p_all.solution == "B") & p_all[["X", "Y", "Z", "t0"]].notna().all(axis=1)].copy()
+    p = p_all[p_all.comment == "solution found"]
+    # Draw only receivers the solver used (r0-r3 of any solution); receivers left out of positioning, e.g. CFD05
+    # without a clock correction, are not shown on the per-fish figures.
+    used = set(pd.unique(p_all[["r0", "r1", "r2", "r3"]].astype(str).to_numpy().ravel()))
+    dropped = [r for r in rec.index if r not in used]
+    rec = rec.loc[[r for r in rec.index if r in used]]
+    if dropped:
+        print("receivers not used for positioning (not drawn): %s" % ", ".join(dropped))
     # Determine which tags to process
     if args.tags:
         tags = [t for t in args.tags if (p.Tag_ID == t).any()]
@@ -364,6 +451,7 @@ def main():
 
     qc_rows = []
     consensus = {}
+    consensus_all = {}  # hull filter off: spatial SD products only
     for tag in tags:
         print("=" * 64)
         print("TAG %s" % tag)
@@ -382,6 +470,12 @@ def main():
         # ---- verified item12 chain: consensus -> smooth -> Kalman
         g = legacy_receiver_set_consensus(sub)
         consensus[tag] = g
+        raw_all = p_all[p_all.Tag_ID == tag]
+        if len(raw_all) > len(raw):
+            consensus_all[tag] = legacy_receiver_set_consensus(
+                raw_all[(raw_all.Z <= 0) & (raw_all.Z >= floor_m)].copy())
+        else:
+            consensus_all[tag] = g
         gs, n_rej = smooth_track(g, jump_limit_m=10.0, jump_window=11, smooth_window=3)
         gk, _ = kalman_filter_track(gs, process_noise=2.0, measurement_noise=1.0,
                                     z_noise=0.5, max_gap_s=20.0)
@@ -457,10 +551,18 @@ def main():
             ax_plan.set_xlabel("X (m)")
             ax_plan.set_ylabel("Y (m)")
             ax_plan.set_title(tag, fontweight="bold", fontsize=12)
+            # Zoom to this fish's detections, always keeping the positioning receivers in view.
+            xs = np.concatenate([gk.x.to_numpy(float), rec.X_t.to_numpy(float)])
+            ys = np.concatenate([gk.y.to_numpy(float), rec.Y_t.to_numpy(float)])
+            pad = max(5.0, 0.03 * max(np.ptp(xs), np.ptp(ys)))
+            ax_plan.set_xlim(xs.min() - pad, xs.max() + pad)
+            ax_plan.set_ylim(ys.min() - pad, ys.max() + pad)
             ax_plan.set_aspect("equal")
 
             span_h = round((t1 - t0) / 3600.0, 1)
-            cbar_ax = fig.add_axes([0.78, 0.55, 0.02, 0.35])
+            # Colour bar attached to the map's right edge, so it moves with the map and never covers it.
+            from mpl_toolkits.axes_grid1 import make_axes_locatable
+            cbar_ax = make_axes_locatable(ax_plan).append_axes("right", size="3%", pad=0.15)
             cbar = fig.colorbar(ax_plan.collections[0], cax=cbar_ax, label="Fraction of Time Span (Time Span = %.1f Hours)" % span_h)
 
             ax_plan.legend(loc="lower left", fontsize=8)
@@ -588,7 +690,16 @@ def main():
     pd.DataFrame(qc_rows).to_csv(out / "fish_qc.csv", index=False)
     # Single client CSV for all tags (replaces the former per-tag <TAG>_positions.csv files), then the spatial SD map.
     table, hull_ids = write_fish_positions(con, out, tags, consensus, floor_m)
-    write_spatial_sd(table, out, pd.read_sql("select * from tblReceiver", con).set_index("Rec_ID"), hull_ids)
+    # Spatial SD: all fixes (hull filter off); map axes keep the extent of the hull-filtered fixes.
+    sd_points = pd.concat([pd.DataFrame({"AT_code": tag, "x_m": g.x.astype(float), "y_m": g.y.astype(float),
+                                         "x_std": g.x_std.astype(float), "y_std": g.y_std.astype(float),
+                                         "z_std": g.z_std.astype(float)})
+                           for tag, g in consensus_all.items() if g is not None and len(g)], ignore_index=True)
+    filtered_xy = table.loc[table.x_m.notna(), ["x_m", "y_m"]].to_numpy(float)
+    plot_extent = sd_extent(filtered_xy if len(filtered_xy) else sd_points[["x_m", "y_m"]].to_numpy(float))
+    color_max = figures_section(run_file).get("sd_color_max_m") if run_file else None
+    write_spatial_sd(sd_points, out, pd.read_sql("select * from tblReceiver", con).set_index("Rec_ID"), hull_ids,
+                     plot_extent, color_max)
     con.close()
     print("=" * 64)
     print("wrote %d tags to %s" % (len(tags), out))

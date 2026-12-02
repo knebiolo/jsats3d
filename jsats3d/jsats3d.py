@@ -350,14 +350,18 @@ class multipath_data_object():
                                                    knots['seconds_residual'].to_numpy(float))
                     applied = 0
                     no_curve = set()
+                    if "clock_segment" in clk.columns:
+                        self.data['clock_correction'] = None
                     for rec_id in self.data['Rec_ID'].unique():
                         mask = self.data['Rec_ID'] == rec_id
                         t = pd.to_numeric(self.data.loc[mask, 'seconds_fix'], errors='coerce')
                         if rec_id in clock_knots:
                             ts, rs = clock_knots[rec_id]
                             if "clock_segment" in clk.columns:
-                                corr = _interpolate_clock_segments(
-                                    clk[clk.Rec_ID == rec_id], t.to_numpy(float))
+                                rec_knots = clk[clk.Rec_ID == rec_id]
+                                corr = _interpolate_clock_segments(rec_knots, t.to_numpy(float))
+                                self.data.loc[mask, 'clock_correction'] = _clock_correction_kind(
+                                    rec_knots, t.to_numpy(float))
                                 invalid = ~np.isfinite(corr)
                                 if invalid.any():
                                     print("  WARNING: %s: excluding %d fish detections outside supported clock segments" %
@@ -949,6 +953,27 @@ def _interpolate_clock_segments(knots, times):
         outside = np.isnan(result)
         result[outside] = corr_all[outside]
     return result
+
+
+CLOCK_CORRECTION_RANK = {"normal": 0, "jump_gap": 1, "extrapolated": 2}
+
+
+def _clock_correction_kind(knots, times):
+    """Label how _interpolate_clock_segments corrects each time: 'normal' between a segment's beacon knots,
+    'jump_gap' where a segment's end knot value is held out to its boundary (the midpoint of a clock jump),
+    'extrapolated' outside every segment (nearest correction borrowed)."""
+    kind = np.full(len(times), "extrapolated", dtype=object)
+    for _, segment in knots.dropna(subset=["clock_segment"]).groupby("clock_segment"):
+        ts = segment.dropna(subset=["seconds", "seconds_residual"]).seconds.to_numpy(float)
+        if not len(ts):
+            continue
+        start, end = ts.min(), ts.max()
+        if "clock_segment_start" in segment and "clock_segment_end" in segment:
+            start = float(segment.clock_segment_start.iloc[0])
+            end = float(segment.clock_segment_end.iloc[0])
+        kind[(times >= start) & (times <= end)] = "jump_gap"
+        kind[(times >= ts.min()) & (times <= ts.max())] = "normal"
+    return kind
 
 
 def _segmented_clock_dbscan(receiver_dat, period):
@@ -1552,9 +1577,12 @@ class position():
             return z_value
         return z_value + float(self.WSELfun(timestamp)) - ref
     
-    def Deng(self,print_output = False, water_column = False):
+    def Deng(self,print_output = False, water_column = False, stream = False):
         # water_column: flag solutions above the water surface (WSEL at the transmission) or more than 4 m below
         # the lowest receiver as 'outside water column - rejected'; off by default to keep legacy output unchanged
+        # stream: write each 50,000-row chunk to the solution CSVs as it is made instead of holding the whole table
+        # (identical files, a fraction of the memory). DengSolutionA/B_unfiltered are then None; row and comment
+        # counts are in DengSolution_rows / DengSolution_comments. Off by default (callers that need the frames).
         def point_in_hull(point,hull):
             tolerance = 1e-12
             return all(
@@ -1570,13 +1598,39 @@ class position():
         # rows are gathered and turned into a frame in chunks; appending to a growing frame per solution is quadratic
         pending = {'A': [], 'B': []}
         chunks = {'A': [], 'B': []}
+        out_paths = {w: os.path.join(self.outputWS, "%s_solution%s.csv" % (self.tag, w)) for w in ('A', 'B')}
+        written = {'A': 0, 'B': 0}
+        comment_counts = {'A': {}, 'B': {}}
+        def finish(sol):
+            # numeric columns and the optional water-column flag; row-wise, so per chunk equals whole table
+            for col in ('transNo', 'X', 'Y', 'Z', 'ToA'):
+                sol[col] = pd.to_numeric(sol[col])
+            if water_column:
+                valid = self.WSELfun.y > 0                                     # tblWSEL can hold zero placeholders
+                surf_t, surf_z = self.WSELfun.x[valid], self.WSELfun.y[valid]
+                z_floor = float(self.ephemeris.Z_t.min()) - 4.0
+                found = sol.comment == 'solution found'
+                outside = (sol.Z > np.interp(sol.ToA, surf_t, surf_z)) | (sol.Z < z_floor)
+                sol.loc[found & outside, 'comment'] = 'outside water column - rejected'
+            return sol
+        def write_chunk(which, frame):
+            frame = finish(frame)
+            frame.index = pd.RangeIndex(written[which], written[which] + len(frame))
+            frame.to_csv(out_paths[which], mode = 'a' if written[which] else 'w', header = not written[which])
+            written[which] += len(frame)
+            for k, v in frame.comment.value_counts().items():
+                comment_counts[which][k] = comment_counts[which].get(k, 0) + int(v)
         # PERF 2026-10-26: add_row accepts both legacy DataFrame rows and fast-path tuples.
         def add_row(which, row):
             if isinstance(row, pd.DataFrame):
                 row = row.to_numpy()[0]
             pending[which].append(row)
             if len(pending[which]) >= 50000:
-                chunks[which].append(pd.DataFrame(np.array(pending[which], dtype = str), columns = Solution_Cols))
+                frame = pd.DataFrame(np.array(pending[which], dtype = str), columns = Solution_Cols)
+                if stream:
+                    write_chunk(which, frame)
+                else:
+                    chunks[which].append(frame)
                 pending[which] = []
         def collect_rows(which):
             if pending[which]:
@@ -1911,33 +1965,21 @@ class position():
                 add_row('A', row)
                 add_row('B', row)
 
-        SolutionA = collect_rows('A')
-        SolutionB = collect_rows('B')
+        if stream:
+            for which in ('A', 'B'):
+                if pending[which] or not written[which]:
+                    rows = pending[which]
+                    frame = (pd.DataFrame(np.array(rows, dtype = str), columns = Solution_Cols) if rows
+                             else pd.DataFrame(columns = Solution_Cols))
+                    write_chunk(which, frame)
+                    pending[which] = []
+            self.DengSolutionA_unfiltered = self.DengSolutionB_unfiltered = None
+            self.DengSolution_rows = dict(written)
+            self.DengSolution_comments = comment_counts
+            return
 
-        def distF(row):
-            pos1 = np.asarray(row['pos'])
-            pos2 = np.asarray(row['nextPos'])
-            return np.linalg.norm(pos1-pos2)
-        
-        SolutionA['transNo'] = pd.to_numeric(SolutionA['transNo'])
-        SolutionA['X'] = pd.to_numeric(SolutionA['X'])
-        SolutionA['Y'] = pd.to_numeric(SolutionA['Y'])
-        SolutionA['Z'] = pd.to_numeric(SolutionA['Z'])
-        SolutionA['ToA'] = pd.to_numeric(SolutionA['ToA'])
-        SolutionB['transNo'] = pd.to_numeric(SolutionB['transNo'])
-        SolutionB['X'] = pd.to_numeric(SolutionB['X'])
-        SolutionB['Y'] = pd.to_numeric(SolutionB['Y'])
-        SolutionB['Z'] = pd.to_numeric(SolutionB['Z'])
-        SolutionB['ToA'] = pd.to_numeric(SolutionB['ToA'])
-
-        if water_column:
-            valid = self.WSELfun.y > 0                                         # tblWSEL can hold zero placeholders
-            surf_t, surf_z = self.WSELfun.x[valid], self.WSELfun.y[valid]
-            z_floor = float(self.ephemeris.Z_t.min()) - 4.0
-            for sol in (SolutionA, SolutionB):
-                found = sol.comment == 'solution found'
-                outside = (sol.Z > np.interp(sol.ToA, surf_t, surf_z)) | (sol.Z < z_floor)
-                sol.loc[found & outside, 'comment'] = 'outside water column - rejected'
+        SolutionA = finish(collect_rows('A'))
+        SolutionB = finish(collect_rows('B'))
 
         self.DengSolutionA_unfiltered = SolutionA
         self.DengSolutionB_unfiltered = SolutionB 
