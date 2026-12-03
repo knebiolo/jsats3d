@@ -75,7 +75,8 @@ except ImportError:
 DENG_WORKERS = 16          # parallel Deng workers (0 = serial, auto-detects cpu count if >0)
 DENG_MIN_FREE_GB = 15.0    # [ats_2025_pipeline] deng_min_free_gb: start a Deng tag only with this much memory available
 DENG_MIN_FREE_DISK_GB = 10.0  # deng_min_free_disk_gb: start a tag only with this much free disk (otherwise wait)
-DENG_MEMORY_KILL_GB = 0.1  # deng_memory_kill_gb: below this available memory, stop the largest-memory tag (requeued)
+DENG_MEMORY_KILL_GB = 10.0  # deng_memory_kill_gb: below this available memory, stop the largest-memory tag
+                           # (well before the kernel OOM killer, which takes the whole tmux session down)
 DENG_DISK_KILL_GB = 2.0    # deng_disk_kill_gb: below this free disk, stop the tag with the most output (requeued)
 DENG_TAG_SIZE_LIMIT_GB = 10.0  # deng_tag_size_limit_gb: defer tags whose CSVs pass this to a second pass (0 = off)
 DENG_MAX_ATTEMPTS = 3      # deng_max_attempts: memory/disk stops before a tag is reported failed
@@ -157,10 +158,119 @@ def table_names(db):
     return set(lp.query(db, "select name from sqlite_master where type = 'table'").name)
 
 
-def _deng_process(args, result_path):
-    """Process entry for one tag: run _deng_worker and leave its summary for the scheduler in result_path."""
-    result = _deng_worker(*args)
+def _tag_process(target, args, result_path):
+    """Process entry for one tag: run target(*args) and leave its summary for the scheduler in result_path."""
+    result = target(*args)
     Path(result_path).write_text(json.dumps(result, default=str))
+
+
+def run_tag_processes(label, queue, target, make_args, result_folder, on_done, disk_path, *, output_bytes=None,
+                      size_limit_gb=0, cleanup=None, second_pass_order=None):
+    """Run target(*make_args(tag)) for every tag in queue, one process per tag and DENG_WORKERS at a time; returns
+    {tag: result}. A tag only starts with >= DENG_MIN_FREE_GB memory and >= DENG_MIN_FREE_DISK_GB disk free
+    (otherwise starts wait; nothing is stopped), and starts are DENG_START_SPACING_S apart so each new worker's
+    memory shows before the next. A watchdog checks every 2 s: if available memory falls below DENG_MEMORY_KILL_GB,
+    the tag using the most memory is stopped before the kernel OOM killer acts (that would take the whole tmux
+    session down) and set aside to run ALONE once everything else is done; only a stop while running alone counts
+    as an attempt. With output_bytes, the tag with the largest output is stopped if free disk falls below
+    DENG_DISK_KILL_GB. With size_limit_gb, a tag whose output passes it is deferred to a second pass with no size
+    limit. A stopped tag is cleaned up with cleanup(tag); after DENG_MAX_ATTEMPTS counted stops it is reported
+    failed. on_done(tag, result) runs as each tag finishes."""
+    import multiprocessing as _mp
+    result_dir = Path(lp.fresh_folder(result_folder))
+    ctx = _mp.get_context("spawn")
+    queue = list(queue)
+    results, running, deferred, solo, attempts = {}, {}, [], [], {}
+    size_limit_bytes = size_limit_gb * 1024 ** 3 if output_bytes and size_limit_gb > 0 else None
+    last_wait_note, last_start, alone = 0.0, 0.0, None
+    n_todo, n_done = len(queue), 0
+
+    def stop(tag, reason, requeue_to, counts=True):
+        nonlocal alone
+        proc = running.pop(tag)
+        proc.kill()
+        proc.join()
+        alone = None if alone == tag else alone
+        if cleanup:
+            cleanup(tag)
+        if counts:
+            attempts[tag] = attempts.get(tag, 0) + 1
+        if attempts.get(tag, 0) >= DENG_MAX_ATTEMPTS:
+            results[tag] = {"tag": tag, "error": "stopped %d times (last: %s)" % (attempts[tag], reason)}
+            print("%s: %s stopped (%s); giving up after %d attempts" % (label, tag, reason, attempts[tag]), flush=True)
+        else:
+            requeue_to.append(tag)
+            where = "set aside to run alone at the end" if requeue_to is solo else "moved to the back"
+            print("%s: %s stopped (%s); %s" % (label, tag, reason, where), flush=True)
+
+    def can_start(mem):
+        nonlocal last_wait_note
+        disk = shutil.disk_usage(disk_path).free / 1024 ** 3
+        if (mem is not None and mem < DENG_MIN_FREE_GB) or disk < DENG_MIN_FREE_DISK_GB:
+            if time.time() - last_wait_note > 300:
+                print("%s: waiting to start (%s GB memory, %.1f GB disk free); %d running, %d queued, %d deferred, "
+                      "%d to run alone" % (label, "%.1f" % mem if mem is not None else "?", disk, len(running),
+                                           len(queue), len(deferred), len(solo)), flush=True)
+                last_wait_note = time.time()
+            return False
+        return True
+
+    def start(tag):
+        nonlocal last_start
+        (result_dir / ("%s.json" % tag)).unlink(missing_ok=True)
+        proc = ctx.Process(target=_tag_process, daemon=True,
+                           args=(target, make_args(tag), str(result_dir / ("%s.json" % tag))))
+        proc.start()
+        running[tag] = proc
+        last_start = time.time()
+
+    if available_memory_gb() is None:
+        print("%s: available memory unknown on this machine; memory guards off" % label, flush=True)
+    try:
+        while queue or running or deferred or solo:
+            for tag, proc in list(running.items()):
+                if not proc.is_alive():
+                    proc.join()
+                    running.pop(tag)
+                    alone = None if alone == tag else alone
+                    rp = result_dir / ("%s.json" % tag)
+                    results[tag] = (json.loads(rp.read_text()) if rp.exists() else
+                                    {"tag": tag, "error": "worker exited with code %s" % proc.exitcode})
+                    on_done(tag, results[tag])
+                    n_done += 1
+                    print("%s: %s done (%d/%d this run, %s s)%s" % (
+                        label, tag, n_done, n_todo, results[tag].get("seconds", "?"),
+                        "  ERROR: %s" % results[tag]["error"] if "error" in results[tag] else ""), flush=True)
+            mem = available_memory_gb()
+            if mem is not None and mem < DENG_MEMORY_KILL_GB and running:
+                victim = max(running, key=lambda t: process_rss_gb(running[t].pid))
+                stop(victim, "memory: %.2f GB available" % mem, solo, counts=len(running) == 1)
+            disk = shutil.disk_usage(disk_path).free / 1024 ** 3
+            if output_bytes and disk < DENG_DISK_KILL_GB and running:
+                stop(max(running, key=output_bytes), "disk: %.1f GB free" % disk, deferred if size_limit_bytes else queue)
+            if size_limit_bytes:
+                for tag in [t for t in running if output_bytes(t) > size_limit_bytes]:
+                    stop(tag, "output over %g GB" % size_limit_gb, deferred, counts=False)
+            if not queue and not running and deferred:
+                queue = sorted(deferred, key=second_pass_order) if second_pass_order else deferred
+                deferred, size_limit_bytes = [], None
+                print("%s: second pass, %d large tag(s) with no size limit: %s" % (label, len(queue), queue), flush=True)
+            # At most one start per 2 s pass, spaced DENG_START_SPACING_S apart, so the watchdog never pauses.
+            spaced = mem is None or time.time() - last_start >= DENG_START_SPACING_S
+            if alone is None and spaced:
+                if queue and len(running) < DENG_WORKERS:
+                    if can_start(mem):
+                        start(queue.pop(0))
+                elif not queue and not deferred and solo and not running and can_start(mem):
+                    alone = solo.pop(0)
+                    print("%s: %s running alone (stopped for memory alongside other tags)" % (label, alone), flush=True)
+                    start(alone)
+            time.sleep(2)
+    finally:
+        for proc in running.values():
+            proc.kill()
+    shutil.rmtree(result_dir, ignore_errors=True)
+    return results
 
 
 def process_rss_gb(pid):
@@ -206,14 +316,6 @@ def need_rows(db, table, where="", params=(), minimum=1):
     if n < minimum:
         raise RuntimeError("check failed: %s has %d rows %s (expected at least %d)" % (table, n, where, minimum))
     return n
-
-
-
-
-
-
-
-
 
 
 # ----------------------------------------------------------------------------------------------- steps
@@ -786,99 +888,21 @@ def positions_run(c):
         n = len(c.tags)
         print("DENG: parallel mode, %d workers, %d tags" % (DENG_WORKERS, n), flush=True)
         
-        # One process per tag, so a single tag can be stopped. Pass 1 runs the smallest tags first; a tag whose
-        # solution CSVs grow past deng_tag_size_limit_gb is stopped and deferred to pass 2, which runs the deferred
-        # (large) tags with no size limit once everything else is done. A tag only starts with >= deng_min_free_gb
-        # memory and >= deng_min_free_disk_gb disk available (otherwise starts wait; nothing is stopped). While tags
-        # run, a watchdog stops the tag using the most memory if available memory falls below deng_memory_kill_gb
-        # (requeued at the back), and the tag with the largest output if free disk falls below deng_disk_kill_gb.
-        # A stopped tag's partial CSVs are deleted; after deng_max_attempts memory/disk stops it is reported failed.
         results = {tag: m["result"] for tag, m in resumed.items()}
         queue = sorted([t for t in c.tags if t not in resumed], key=lambda t: sizes.get(t, 0))
-        if available_memory_gb() is None:
-            print("DENG: available memory unknown on this machine; memory guards off", flush=True)
-        else:
+        if available_memory_gb() is not None:
             print("DENG: a tag starts only with >= %.0f GB memory and >= %.0f GB disk free; tags over %g GB of "
                   "output are deferred to a second pass" % (DENG_MIN_FREE_GB, DENG_MIN_FREE_DISK_GB,
                                                             DENG_TAG_SIZE_LIMIT_GB), flush=True)
-        result_dir = Path(lp.fresh_folder(c.work / "positions_results"))
-        ctx = _mp.get_context("spawn")
-        running, deferred, attempts = {}, [], {}
-        size_limit_bytes = DENG_TAG_SIZE_LIMIT_GB * 1024 ** 3 if DENG_TAG_SIZE_LIMIT_GB > 0 else None
-        last_wait_note = 0.0
-        n_todo, n_done = len(queue), 0
-
-        def tag_bytes(tag):
-            return sum(f.stat().st_size for f in (out / ("%s_solution%s.csv" % (tag, r)) for r in "AB") if f.exists())
-
-        def stop(tag, reason, requeue_to, counts=True):
-            proc = running.pop(tag)
-            proc.kill()
-            proc.join()
-            for r in "AB":
-                (out / ("%s_solution%s.csv" % (tag, r))).unlink(missing_ok=True)
-            if counts:
-                attempts[tag] = attempts.get(tag, 0) + 1
-            if attempts.get(tag, 0) >= DENG_MAX_ATTEMPTS:
-                results[tag] = {"tag": tag, "error": "stopped %d times (last: %s)" % (attempts[tag], reason)}
-                print("DENG: %s stopped (%s); giving up after %d attempts" % (tag, reason, attempts[tag]), flush=True)
-            else:
-                requeue_to.append(tag)
-                print("DENG: %s stopped (%s); moved to the back" % (tag, reason), flush=True)
-
-        try:
-            while queue or running or deferred:
-                if not queue and not running:
-                    queue = sorted(deferred, key=lambda t: -sizes.get(t, 0))
-                    deferred, size_limit_bytes = [], None
-                    print("DENG: second pass, %d large tag(s) with no size limit: %s" % (len(queue), queue), flush=True)
-                for tag, proc in list(running.items()):
-                    if not proc.is_alive():
-                        proc.join()
-                        running.pop(tag)
-                        rp = result_dir / ("%s.json" % tag)
-                        results[tag] = (json.loads(rp.read_text()) if rp.exists() else
-                                        {"tag": tag, "error": "worker exited with code %s" % proc.exitcode})
-                        mark_deng_done(c, tag, signatures[tag], results[tag])
-                        n_done += 1
-                        print("DENG: %s done (%d/%d this run, %s s)%s" % (
-                            tag, n_done, n_todo, results[tag].get("seconds", "?"),
-                            "  ERROR: %s" % results[tag]["error"] if "error" in results[tag] else ""), flush=True)
-                mem = available_memory_gb()
-                if mem is not None and mem < DENG_MEMORY_KILL_GB and running:
-                    stop(max(running, key=lambda t: process_rss_gb(running[t].pid)),
-                         "memory: %.2f GB available" % mem, queue)
-                disk = shutil.disk_usage(out).free / 1024 ** 3
-                if disk < DENG_DISK_KILL_GB and running:
-                    stop(max(running, key=tag_bytes), "disk: %.1f GB free" % disk,
-                         deferred if size_limit_bytes else queue)
-                if size_limit_bytes:
-                    for tag in [t for t in running if tag_bytes(t) > size_limit_bytes]:
-                        stop(tag, "output over %g GB" % DENG_TAG_SIZE_LIMIT_GB, deferred, counts=False)
-                while queue and len(running) < DENG_WORKERS:
-                    mem = available_memory_gb()
-                    disk = shutil.disk_usage(out).free / 1024 ** 3
-                    if (mem is not None and mem < DENG_MIN_FREE_GB) or disk < DENG_MIN_FREE_DISK_GB:
-                        if time.time() - last_wait_note > 300:
-                            print("DENG: waiting to start (%s GB memory, %.1f GB disk free); %d running, %d queued, "
-                                  "%d deferred" % ("%.1f" % mem if mem is not None else "?", disk, len(running),
-                                                   len(queue), len(deferred)), flush=True)
-                            last_wait_note = time.time()
-                        break
-                    tag = queue.pop(0)
-                    (result_dir / ("%s.json" % tag)).unlink(missing_ok=True)
-                    proc = ctx.Process(target=_deng_process, daemon=True, args=(
-                        (str(c.db), tag, c.receivers_3d, str(out), str(c.work / "figures"), tb_json),
-                        str(result_dir / ("%s.json" % tag))))
-                    proc.start()
-                    running[tag] = proc
-                    if mem is not None:
-                        time.sleep(DENG_START_SPACING_S)  # let the new worker load its fish before reading memory again
-                time.sleep(2)
-        finally:
-            for proc in running.values():
-                proc.kill()
-        shutil.rmtree(result_dir, ignore_errors=True)
+        csvs = lambda tag: [out / ("%s_solution%s.csv" % (tag, r)) for r in "AB"]
+        results.update(run_tag_processes(
+            "DENG", queue, _deng_worker,
+            lambda tag: (str(c.db), tag, c.receivers_3d, str(out), str(c.work / "figures"), tb_json),
+            c.work / "positions_results", lambda tag, res: mark_deng_done(c, tag, signatures[tag], res),
+            out, output_bytes=lambda tag: sum(f.stat().st_size for f in csvs(tag) if f.exists()),
+            size_limit_gb=DENG_TAG_SIZE_LIMIT_GB,
+            cleanup=lambda tag: [f.unlink(missing_ok=True) for f in csvs(tag)],
+            second_pass_order=lambda tag: -sizes.get(tag, 0)))
         
         # Collect results in tag order
         errors = []
@@ -957,61 +981,6 @@ def positions_run(c):
     return notes
 
 
-def export_done(c):
-    return "tblPositions_Deng" in table_names(c.db)
-
-
-def export_run(c):
-    """Step 11: load the position files into tblPositions_Deng (the legacy loader deletes the files)."""
-    positions = c.work / "positions"
-    lp.widen_table(c.db, "tblPositions_Deng", positions, extra=("solution", "Tag_ID"))
-    jsats3d.positions_data_management("Deng", str(positions), str(c.db))
-    total = need_rows(c.db, "tblPositions_Deng")
-    found = count(c.db, "tblPositions_Deng", "where comment = 'solution found'")
-    return {"rows": total, "solution_found": found,
-            "by_tag_root": lp.query(c.db, "select Tag_ID, solution, count(*) n, sum(comment = 'solution found') found "
-                                          "from tblPositions_Deng group by Tag_ID, solution").to_dict("records")}
-
-
-def bathymetry_check_done(c):
-    """Bathymetry check is done when the check columns exist in tblPositions_Deng."""
-    if "tblPositions_Deng" not in table_names(c.db):
-        return False
-    cols = {r[1] for r in lp.query(c.db, "pragma table_info(tblPositions_Deng)").itertuples(index=False, name=None)}
-    return "bathymetry_check" in cols
-
-
-def bathymetry_check_run(c):
-    """Step 11b: apply bathymetry-based water column filtering to position solutions.
-
-    Reads [ats_2025_pipeline] bathymetry settings:
-        bathy_path          â€“ path to bathymetry XYZ/CSV/GeoTIFF
-        bathy_input_crs     â€“ CRS of the input file (default EPSG:26910)
-        water_column        â€“ if true and no bathy data, apply WSEL-only check
-    """
-    ats = c._ats
-    bathy_path = ats.get("bathy_path")
-    water_column = ats.get("water_column", False)
-
-    if not bathy_path and not water_column:
-        return {"status": "skipped", "reason": "no bathy_path, water_column = false"}
-
-    from jsats3d import bathymetry as bth
-
-    if bathy_path:
-        bathy_path = lp.resolve_path(bathy_path)
-        input_crs = ats.get("bathy_input_crs", "EPSG:26910")
-        print(f"Bathymetry: loading {bathy_path} (CRS: {input_crs})")
-        n = bth.load_xyz(str(c.db), bathy_path, input_crs=input_crs)
-        print("Bathymetry: checking position solutions")
-        bth.check_positions(str(c.db), wsel_tolerance_m=0.05)
-        return {"status": "bathymetry", "points_loaded": n}
-    else:
-        print("Bathymetry: no bathy data; applying WSEL-only water column check")
-        bth.check_positions_simple(str(c.db), water_column=True)
-        return {"status": "water_column_only"}
-
-
 # Step 11c (optional, [positioning] premedian_filter = true): pre-median screen of the Deng solutions of each
 # transmission, so clock-jump artefacts cannot bias the per-transmission median/mean used downstream. Rejected rows
 # stay in tblPositions_Deng with a 'premedian ...' comment (downstream selects comment = 'solution found').
@@ -1036,48 +1005,39 @@ def premedian_settings(c):
             "min_sets": int(p.get("premedian_min_sets", 2))}
 
 
-def premedian_rejected(c):
-    return count(c.db, "tblPositions_Deng", "where comment like 'premedian%'")
+# ----------------------------------------------------------------------------------- step 11: per-fish products
+# Steps 11 (export), 11b (bathymetry check), 11c (pre-median) and 12c (positions DBSCAN) and the fish figures, done
+# one fish at a time by DENG_WORKERS processes (run_tag_processes: same memory/disk guards as step 10), so no step
+# holds more than one fish's solutions in memory (whole-table versions ran out of memory at 486 fish). Per fish: read
+# its step-10 CSVs in chunks, flag solved rows (bathymetry, pre-median), load every row into tblPositions_Deng, run
+# DBSCAN on its pings into tblPositions_DengDBSCAN, then its figures and fish_positions/qc/SD pieces. A finished fish
+# gets a marker (resumable; a retried fish's rows are deleted first). Fish without a step-10 marker (failed in step
+# 10) are skipped and listed. A last pass combines the pieces into fish_positions.csv, fish_qc.csv and the SD maps.
+FISH_DONE_FOLDER = "fish_products_done"
+FISH_PARTS_FOLDER = "fish_products_parts"
+BATHY_COLUMNS = ("bathymetry_check", "bathy_z", "wsel_at_time")
+CSV_CHUNK_ROWS = 1_000_000
+SOLVED = "solution found"
 
 
-def premedian_done(c):
-    if not premedian_settings(c)["enabled"]:
-        return True
-    if "tblPreMedianFilter" not in table_names(c.db) or "tblPositions_Deng" not in table_names(c.db):
-        return False
-    saved = lp.query(c.db, "select total_rows, rejected, settings from tblPreMedianFilter where scope = 'all'")
-    return (not saved.empty and int(saved.total_rows.iloc[0]) == count(c.db, "tblPositions_Deng")
-            and int(saved.rejected.iloc[0]) == premedian_rejected(c)
-            and json.loads(saved.settings.iloc[0]) == premedian_settings(c))
+def premedian_pairwise(gpu):
+    """Squared XY distances between all solutions of one transmission: GPU (PyTorch) or CPU (NumPy)."""
+    if gpu:
+        import torch as _torch
+
+        def pairwise(p):
+            x = _torch.from_numpy(p).to(dtype=_torch.float32)
+            xx = (x * x).sum(dim=1, keepdim=True)
+            return (xx + xx.T - 2.0 * (x @ x.T)).clamp(min=0.0).cpu().numpy()
+        return pairwise
+    return lambda p: ((p[:, None, :] - p[None, :, :]) ** 2).sum(axis=-1)
 
 
-def premedian_run(c):
-    """Step 11c (optional): box gate (3D receiver hull + margin, surface to deepest receiver - pad; premedian_box /
-    premedian_box_z switch it or its Z limits off; non-finite solutions are always rejected), then per
-    transmission and root keep the solutions within radius_m (XY) of the densest solution; fewer than min_sets
-    distinct receiver sets rejects the transmission. With the filter on, positions_dbscan uses the ping median.
-    
-    Uses GPU-accelerated pairwise distances (PyTorch) on DGX Spark when available; falls back to NumPy on CPU.
-    """
-    s = premedian_settings(c)
-    if not s["enabled"]:
-        return {"skipped": "premedian_filter = false (positions unchanged)"}
-    from scipy.spatial import ConvexHull
-    con = sqlite3.connect(c.db)
-    reset = con.execute("update tblPositions_Deng set comment = 'solution found' where comment like 'premedian%'").rowcount
-    con.commit()
-    rec = lp.query(c.db, "select Rec_ID, X_t, Y_t, Z_t from tblReceiver").set_index("Rec_ID")
-    missing = [r for r in c.receivers_3d if r not in rec.index]
-    if missing:
-        con.close()
-        raise RuntimeError("check failed: receivers_3d not in tblReceiver: %s" % missing)
-    rec = rec.loc[c.receivers_3d, ["X_t", "Y_t", "Z_t"]].astype(float)
-    eq = ConvexHull(rec[["X_t", "Y_t"]].to_numpy()).equations
-    z_min = float(rec.Z_t.min()) - s["box_z_pad_m"]
-    pos = lp.query(c.db, "select rowid as rid, Tag_ID, solution, transNo, r0, r1, r2, r3, X, Y, Z "
-                         "from tblPositions_Deng where comment = 'solution found'")
-    for col in ("X", "Y", "Z"):
-        pos[col] = pd.to_numeric(pos[col], errors="coerce")
+def premedian_reasons(pos, s, eq, z_min, pairwise):
+    """Pre-median screen of one fish's solved rows (solution, transNo, r0-r3, X, Y, Z): box gate (3D receiver hull +
+    margin, surface to deepest receiver - pad; non-finite solutions always rejected), then per transmission and root
+    keep the solutions within radius_m (XY) of the densest solution; fewer than min_sets distinct receiver sets
+    rejects the transmission. Returns the rejection reason per row ('' = kept) and the box mask."""
     xy = pos[["X", "Y"]].to_numpy(dtype=float)
     finite = np.isfinite(pos[["X", "Y", "Z"]].to_numpy(dtype=float)).all(axis=1)
     # Largest signed distance beyond a hull edge (unit normals); <= margin means inside the mitred margin band.
@@ -1087,31 +1047,14 @@ def premedian_run(c):
         box_bad = box_bad | (beyond > s["box_margin_m"])
         if s["box_z"]:
             box_bad = box_bad | (pos.Z.to_numpy() > s["box_z_top_m"]) | (pos.Z.to_numpy() < z_min)
-    reason = pd.Series("", index=pos.index)
+    reason = pd.Series("", index=pos.index, dtype=object)
     reason[box_bad] = PREMEDIAN_BOX
     keep = pos[~box_bad]
     sets = pd.Series(["+".join(r) for r in np.sort(keep[["r0", "r1", "r2", "r3"]].astype(str).to_numpy(), axis=1)],
                      index=keep.index)
     r2 = s["radius_m"] ** 2
-    
-    # Pairwise distance function: GPU (PyTorch) or CPU (NumPy)
-    if _GPU_PREMEDIAN:
-        import torch as _torch
-        def _pairwise_d2(p):
-            # p: (n, 2) numpy array -> compute squared Euclidean distances on GPU
-            # ||a-b||^2 = ||a||^2 + ||b||^2 - 2*a.b
-            x = _torch.from_numpy(p).to(dtype=_torch.float32)  # (n, 2)
-            xx = (x * x).sum(dim=1, keepdim=True)              # (n, 1)
-            d2 = xx + xx.T - 2.0 * (x @ x.T)                   # (n, n)
-            d2 = d2.clamp(min=0.0)                              # numerical safety
-            return d2.cpu().numpy()
-    else:
-        def _pairwise_d2(p):
-            return ((p[:, None, :] - p[None, :, :]) ** 2).sum(axis=-1)
-    
-    for _, g in keep.groupby(["Tag_ID", "solution", "transNo"], sort=False):
-        p = g[["X", "Y"]].to_numpy(dtype=float)
-        d2 = _pairwise_d2(p)
+    for _, g in keep.groupby(["solution", "transNo"], sort=False):
+        d2 = pairwise(g[["X", "Y"]].to_numpy(dtype=float))
         near = d2 <= r2
         n = near.sum(axis=1)
         ties = np.flatnonzero(n == n.max())
@@ -1121,58 +1064,526 @@ def premedian_run(c):
             reason[g.index] = PREMEDIAN_UNSUPPORTED
         else:
             reason[g.index[~inside]] = PREMEDIAN_OUTLIER
-    flagged = reason[reason != ""]
-    con.executemany("update tblPositions_Deng set comment = ? where rowid = ?",
-                    list(zip(flagged.to_numpy(), pos.loc[flagged.index, "rid"].astype(int).tolist())))
-    # Audit: per tag/root and per receiver (share of the receiver's solutions that were rejected).
-    pos["reason"] = reason
-    rows = []
-    for (tag, root), g in pos.groupby(["Tag_ID", "solution"]):
-        rows.append({"scope": "tag_root", "Tag_ID": tag, "solution": root, "Rec_ID": None, "found_before": len(g),
-                     "box": int((g.reason == PREMEDIAN_BOX).sum()), "outlier": int((g.reason == PREMEDIAN_OUTLIER).sum()),
-                     "unsupported": int((g.reason == PREMEDIAN_UNSUPPORTED).sum()),
-                     "kept_transmissions": int(g[g.reason == ""].transNo.nunique()),
-                     "transmissions_before": int(g.transNo.nunique())})
-    members = pos[["r0", "r1", "r2", "r3"]].astype(str)
-    for r in sorted(set(members.to_numpy().ravel()) - {"nan", "None"}):
-        g = pos[members.eq(r).any(axis=1)]
-        rows.append({"scope": "receiver", "Tag_ID": None, "solution": None, "Rec_ID": r, "found_before": len(g),
-                     "box": int((g.reason == PREMEDIAN_BOX).sum()), "outlier": int((g.reason == PREMEDIAN_OUTLIER).sum()),
-                     "unsupported": int((g.reason == PREMEDIAN_UNSUPPORTED).sum()),
-                     "kept_transmissions": None, "transmissions_before": None})
-    summary = pd.DataFrame(rows)
-    summary["rejected_share"] = (summary.box + summary.outlier + summary.unsupported) / summary.found_before.clip(lower=1)
-    total = int(con.execute("select count(*) from tblPositions_Deng").fetchone()[0])
-    summary = pd.concat([summary, pd.DataFrame([{"scope": "all", "found_before": len(pos), "box": int(box_bad.sum()),
-                                                  "outlier": int((reason == PREMEDIAN_OUTLIER).sum()),
-                                                  "unsupported": int((reason == PREMEDIAN_UNSUPPORTED).sum())}])],
-                        ignore_index=True)
-    summary["total_rows"] = total
-    summary["rejected"] = len(flagged)
-    summary["settings"] = json.dumps(s)
-    summary.to_sql("tblPreMedianFilter", con, if_exists="replace", index=False)
-    # Downstream products were built from the unfiltered solutions.
-    con.execute("drop table if exists tblPositions_DengDBSCAN")
+    return reason, box_bad
+
+
+def dbscan_settings(c):
+    """[positioning] positions DBSCAN options (None when positions_dbscan = false)."""
+    if not positions_dbscan_enabled(c):
+        return None
+    p = c._positioning
+    mode = str(p.get("dbscan_mode", "distance")).lower()
+    if mode not in ("distance", "acceleration"):
+        raise ValueError("dbscan_mode must be 'distance' or 'acceleration', got %r" % mode)
+    return {"mode": mode, "eps": float(p.get("dbscan_eps_m", 8.0 if mode == "acceleration" else 5.0)),
+            "min_samples": int(p.get("dbscan_min_samples", 5)), "accel_scale": float(p.get("dbscan_accel_scale", 5.0)),
+            "depth_weight": float(p.get("dbscan_depth_weight", 1.0)), "gap_s": float(p.get("dbscan_accel_gap_s", 12.0)),
+            # With the pre-median filter on, the ping position is the median of the surviving solutions (robust).
+            "agg": "median" if premedian_settings(c)["enabled"] else "mean"}
+
+
+def dbscan_kept_transmissions(rows, d, gpu):
+    """Positions DBSCAN for one fish's root-B solved rows: 'distance' clusters per-transmission XY; 'acceleration'
+    clusters XY, depth * depth_weight and horizontal acceleration * accel_scale. Returns (kept transNo, note)."""
+    DBSCAN, backend = None, "sklearn-cpu"
+    if gpu:
+        try:
+            from cuml.cluster import DBSCAN
+            backend = "cuml-gpu"
+        except ImportError:
+            DBSCAN = None
+    if DBSCAN is None:
+        from sklearn.cluster import DBSCAN
+    rows = rows.assign(**{col: pd.to_numeric(rows[col], errors="coerce") for col in ("X", "Y", "Z", "ToA", "T01")})
+    if d["mode"] == "acceleration":
+        rows = rows.assign(t0=rows.ToA - rows.T01)
+        rows = rows[np.isfinite(rows[["X", "Y", "Z", "t0"]]).all(axis=1) & rows[["X", "Y", "Z"]].abs().lt(1000).all(axis=1)]
+    if rows.empty:
+        return set(), {"mode": d["mode"], "transmissions": 0, "kept": 0, "backend": backend}
+    if d["mode"] == "distance":
+        ping = rows.groupby("transNo")[["X", "Y"]].agg(d["agg"])
+        features = ping.to_numpy(dtype=float)
+    else:
+        ping = rows.groupby("transNo").agg(X=("X", d["agg"]), Y=("Y", d["agg"]), Z=("Z", d["agg"]),
+                                           t0=("t0", "median")).sort_values("t0")
+        accel = ping_acceleration(ping.t0.to_numpy(), ping[["X", "Y"]].to_numpy(), d["gap_s"])
+        accel = np.where(np.isnan(accel), np.nanmedian(accel) if np.isfinite(accel).any() else 0.0, accel)
+        features = np.column_stack([ping.X, ping.Y, d["depth_weight"] * ping.Z, d["accel_scale"] * accel])
+    labels = DBSCAN(eps=d["eps"], min_samples=d["min_samples"]).fit_predict(features)
+    kept = {float(t) for t in ping.index[np.asarray(labels) != -1]}
+    return kept, {"mode": d["mode"], "transmissions": int(len(ping)), "kept": len(kept), "eps_m": d["eps"],
+                  "min_samples": d["min_samples"], "backend": backend}
+
+
+def bathymetry_mode(c):
+    """Step 11b's choice: 'bathymetry' with bathy_path (or water_column and tblBathymetry already loaded), 'wsel' with
+    water_column only, None when both are off."""
+    if c._ats.get("bathy_path"):
+        return "bathymetry"
+    if c._ats.get("water_column", False):
+        return "bathymetry" if "tblBathymetry" in table_names(c.db) else "wsel"
+    return None
+
+
+def fish_figure_settings(c):
+    """[outputs] fish_figures / figure_tags and [figures] options for the per-fish figures and CSVs."""
+    import fish_figures_2025 as ff
+    outputs = c.run.get("outputs", {})
+    if not outputs.get("fish_figures", False):
+        return None
+    products = list(ff.figures_section(c.run_file).get("fish_products", ff.FISH_PRODUCTS))
+    unknown = set(products) - set(ff.FISH_PRODUCTS)
+    if unknown:
+        raise ValueError("[figures] fish_products: unknown %s (choose from %s)" % (sorted(unknown), list(ff.FISH_PRODUCTS)))
+    floor_m, _ = ff.resolve_depth_floor(c.db, None, c.run_file)
+    out = Path(c.paths.get("output_figures") or (c.db.parent / "figures"))
+    return {"out": str(out), "products": products, "floor_m": float(floor_m),
+            "tags": list(outputs.get("figure_tags") or []), "run_file": str(c.run_file)}
+
+
+def fish_settings(c):
+    """Everything a fish's step-11 products depend on besides its step-10 result (its marker signature)."""
+    import fish_figures_2025 as ff
+    con = sqlite3.connect("file:%s?mode=ro" % str(c.db).replace("\\", "/"), uri=True)
+    try:
+        hull = ff.hull_receivers(con, c.receivers_3d)
+    finally:
+        con.close()
+    return json.loads(json.dumps({
+        "bathymetry": bathymetry_mode(c), "bathy_path": str(c._ats.get("bathy_path") or ""),
+        "bathy_crs": c._ats.get("bathy_input_crs", "EPSG:26910"), "premedian": premedian_settings(c),
+        "receivers_3d": list(c.receivers_3d), "dbscan": dbscan_settings(c), "figures": fish_figure_settings(c),
+        "hull": {r: [float(hull.at[r, k]) for k in ("X_t", "Y_t", "Z_t")] for r in hull.index}}, default=str))
+
+
+def fish_eligible_tags(c):
+    """Tags step 10 finished (marker without error); the rest are skipped by step 11."""
+    folder = c.work / DENG_DONE_FOLDER
+    eligible, skipped = [], []
+    for tag in c.tags:
+        marker = folder / ("%s.json" % tag)
+        if marker.exists() and "error" not in json.loads(marker.read_text())["result"]:
+            eligible.append(tag)
+        else:
+            skipped.append(tag)
+    return eligible, skipped
+
+
+def fish_signature(c, tag, settings):
+    return {"positions": json.loads((c.work / DENG_DONE_FOLDER / ("%s.json" % tag)).read_text()), "settings": settings}
+
+
+def fish_markers(c, signatures, prune=True):
+    """Valid step-11 markers {tag: marker}; stale ones are deleted (unless prune is False)."""
+    folder = c.work / FISH_DONE_FOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    done = {}
+    for marker in folder.glob("*.json"):
+        if marker.name == "_combined.json":
+            continue
+        try:
+            m = json.loads(marker.read_text())
+        except ValueError:
+            m = None
+        if m is not None and m.get("signature") == signatures.get(marker.stem):
+            done[marker.stem] = m
+        elif prune:
+            marker.unlink()
+    return done
+
+
+def fish_products_done(c):
+    combined = c.work / FISH_DONE_FOLDER / "_combined.json"
+    if not combined.exists() or "tblPositions_Deng" not in table_names(c.db):
+        return False
+    eligible, _ = fish_eligible_tags(c)
+    settings = fish_settings(c)
+    signatures = {tag: fish_signature(c, tag, settings) for tag in eligible}
+    markers = fish_markers(c, signatures)
+    import fish_figures_2025 as ff
+    return (all(tag in markers for tag in eligible) and
+            json.loads(combined.read_text()) == {"tags": sorted(eligible), "settings": settings,
+                                                 "parts_version": ff.PARTS_VERSION})
+
+
+def delete_fish_rows(db, tag):
+    con = sqlite3.connect(db, timeout=86400)
+    con.execute("pragma secure_delete = off")
+    try:
+        for table in ("tblPositions_Deng", "tblPositions_DengDBSCAN"):
+            if con.execute("select 1 from sqlite_master where type = 'table' and name = ?", (table,)).fetchone():
+                con.execute("delete from %s where Tag_ID = ?" % table, (tag,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def reset_fish_tables(c, settings):
+    """Fresh tblPositions_Deng / tblPositions_DengDBSCAN (columns of the step-10 CSVs, indexed by Tag_ID)."""
+    con = sqlite3.connect(c.db, timeout=86400)
+    con.execute("pragma secure_delete = off")  # Spark's SQLite zero-fills freed pages: hours for a 250 GB drop
+    for table in ("tblPositions_Deng", "tblPositions_DengDBSCAN", "tblPreMedianFilter"):
+        con.execute("drop table if exists %s" % table)
     con.commit()
     con.close()
-    (plot_dbscan_folder(c) / "item12_pipeline_summary.csv").unlink(missing_ok=True)
-    backend = "torch-gpu" if _GPU_PREMEDIAN else "numpy-cpu"
-    print("PRE-MEDIAN FILTER: %d of %d found solutions rejected (box %d, epoch outlier %d, unsupported %d); "
-          "%d earlier premedian flags reset; backend=%s; settings %s" % (len(flagged), len(pos), int(box_bad.sum()),
-          int((reason == PREMEDIAN_OUTLIER).sum()), int((reason == PREMEDIAN_UNSUPPORTED).sum()), reset, backend, s), flush=True)
-    worst = summary[summary.scope == "receiver"].sort_values("rejected_share", ascending=False).head(5)
-    print("PRE-MEDIAN FILTER: highest receiver rejection shares: %s" % ", ".join(
-        "%s %.0f%%" % (r, 100 * v) for r, v in zip(worst.Rec_ID, worst.rejected_share)), flush=True)
-    return {"rejected": len(flagged), "found_before": len(pos), "box": int(box_bad.sum()),
-            "outlier": int((reason == PREMEDIAN_OUTLIER).sum()), "unsupported": int((reason == PREMEDIAN_UNSUPPORTED).sum()),
-            "by_tag_root": summary[summary.scope == "tag_root"][["Tag_ID", "solution", "found_before", "rejected_share",
-                                                                  "transmissions_before", "kept_transmissions"]].to_dict("records"),
-            "receiver_rejected_share": {r: round(float(v), 3) for r, v in zip(worst.Rec_ID, worst.rejected_share)},
-            "settings": s, "backend": backend}
+    extra = ("solution", "Tag_ID") + (BATHY_COLUMNS if settings["bathymetry"] else ())
+    lp.widen_table(c.db, "tblPositions_Deng", c.work / "positions", extra=extra)
+    con = sqlite3.connect(c.db, timeout=86400)
+    con.execute("create index idx_positions_deng_tag on tblPositions_Deng (Tag_ID)")
+    con.execute("create table tblPositions_DengDBSCAN as select * from tblPositions_Deng where 0")
+    con.execute("create index idx_positions_dbscan_tag on tblPositions_DengDBSCAN (Tag_ID)")
+    con.commit()
+    con.close()
+    for folder in (FISH_DONE_FOLDER, FISH_PARTS_FOLDER):
+        shutil.rmtree(c.work / folder, ignore_errors=True)
+        (c.work / folder).mkdir(parents=True)
 
 
+def _fish_tag_worker(cfg_json, tag):
+    """Step 11 for one fish in its own process (see run_tag_processes); returns a summary or {'error': ...}."""
+    began = time.time()
+    try:
+        result = _fish_tag(json.loads(cfg_json), tag)
+    except Exception as error:
+        return {"tag": tag, "error": "%s: %s" % (type(error).__name__, error),
+                "trace": traceback.format_exc()[-3000:], "seconds": round(time.time() - began, 1)}
+    result["seconds"] = round(time.time() - began, 1)
+    return result
 
 
+def _fish_tag(cfg, tag):
+    from jsats3d import bathymetry as bth
+    files = {r: Path(cfg["positions"]) / ("%s_solution%s.csv" % (tag, r)) for r in "AB"}
+    files = {r: f for r, f in files.items() if f.exists()}
+    result = {"tag": tag, "rows": 0, "solved": 0}
+    con = sqlite3.connect(cfg["db"], timeout=86400)
+    con.execute("pragma secure_delete = off")
+    try:
+        for table in ("tblPositions_Deng", "tblPositions_DengDBSCAN"):   # a retried fish starts clean
+            con.execute("delete from %s where Tag_ID = ?" % table, (tag,))
+        con.commit()
+        # Pass 1: the fish's solved rows (and hull-filter rejects, spatial SD only) in compact types.
+        rec_type = pd.CategoricalDtype(cfg["rec_ids"])
+        comment_type = pd.CategoricalDtype([SOLVED, OUTSIDE_ARRAY] + [PREMEDIAN_BOX, PREMEDIAN_OUTLIER, PREMEDIAN_UNSUPPORTED])
+        pieces = []
+        for root, f in files.items():
+            for ch in pd.read_csv(f, chunksize=CSV_CHUNK_ROWS, dtype={"comment": str},
+                                  usecols=["Unnamed: 0", "transNo", "r0", "r1", "r2", "r3", "X", "Y", "Z", "ToA", "T01",
+                                           "comment"]):
+                ch = ch[ch.comment.isin((SOLVED, OUTSIDE_ARRAY))]
+                if len(ch):
+                    ch = ch.rename(columns={"Unnamed: 0": "row"}).assign(solution=root)
+                    for col in ("r0", "r1", "r2", "r3"):
+                        ch[col] = ch[col].astype(str).astype(rec_type)
+                    ch["comment"] = ch.comment.astype(comment_type)
+                    for col in ("transNo", "X", "Y", "Z", "ToA", "T01"):
+                        ch[col] = pd.to_numeric(ch[col], errors="coerce")
+                    pieces.append(ch)
+        sol = (pd.concat(pieces, ignore_index=True) if pieces else
+               pd.DataFrame(columns=["row", "transNo", "r0", "r1", "r2", "r3", "X", "Y", "Z", "ToA", "T01", "comment",
+                                     "solution"]))
+        del pieces
+        solved = (sol.comment == SOLVED).to_numpy()
+        result["solved"] = int(solved.sum())
+        # Bathymetry / water-column flags on the solved rows (step 11b rule).
+        if cfg["bathymetry"]:
+            ctx = bth.water_column_context(cfg["db"], cfg["bathymetry"])
+            if ctx is not None and solved.any():
+                s = sol[solved]
+                checks, bathy_z, wsel = bth.classify_solutions(ctx, s.X, s.Y, s.Z, s.ToA)
+                for col, values in zip(BATHY_COLUMNS, (checks, bathy_z, wsel)):
+                    sol[col] = np.nan if col != "bathymetry_check" else None
+                    sol.loc[solved, col] = values
+                result["bathymetry"] = {k: int(v) for k, v in pd.Series(checks).value_counts().items()}
+        # Pre-median screen (step 11c rule); rejected rows keep their row with a 'premedian ...' comment.
+        audit = None
+        p = cfg["premedian"]
+        if p["enabled"] and solved.any():
+            eq, z_min = np.array(cfg["premedian_eq"]), cfg["premedian_z_min"]
+            pos = sol[solved]
+            reason, box_bad = premedian_reasons(pos, p, eq, z_min, premedian_pairwise(cfg["gpu_premedian"]))
+            flagged = reason[reason != ""]
+            sol.loc[flagged.index, "comment"] = flagged.to_numpy()
+            audit = {"tag_root": [], "receiver": {}}
+            pos = pos.assign(reason=reason)
+            for root, g in pos.groupby("solution"):
+                audit["tag_root"].append({"scope": "tag_root", "Tag_ID": tag, "solution": root, "Rec_ID": None,
+                                          "found_before": len(g), "box": int((g.reason == PREMEDIAN_BOX).sum()),
+                                          "outlier": int((g.reason == PREMEDIAN_OUTLIER).sum()),
+                                          "unsupported": int((g.reason == PREMEDIAN_UNSUPPORTED).sum()),
+                                          "kept_transmissions": int(g[g.reason == ""].transNo.nunique()),
+                                          "transmissions_before": int(g.transNo.nunique())})
+            members = pos[["r0", "r1", "r2", "r3"]].astype(str)
+            for r in sorted(set(members.to_numpy().ravel()) - {"nan", "None"}):
+                g = pos[members.eq(r).any(axis=1)]
+                audit["receiver"][r] = [len(g), int((g.reason == PREMEDIAN_BOX).sum()),
+                                        int((g.reason == PREMEDIAN_OUTLIER).sum()),
+                                        int((g.reason == PREMEDIAN_UNSUPPORTED).sum())]
+            result["premedian"] = audit
+        # Pass 2: every row into tblPositions_Deng, with the flags above (step 11 rule: one row per CSV row).
+        flags = {}
+        for root in files:
+            sub = sol[sol.solution == root].set_index("row")
+            flags[root] = (sub.comment.astype(object)[sub.comment.astype(object) != SOLVED] if p["enabled"] else None,
+                           {col: sub[col] for col in BATHY_COLUMNS if col in sub})
+        for root, f in files.items():
+            changed, bathy = flags[root]
+            for ch in pd.read_csv(f, chunksize=CSV_CHUNK_ROWS):
+                ch["solution"], ch["Tag_ID"] = root, tag
+                key = ch["Unnamed: 0"]
+                if changed is not None and len(changed):
+                    ch["comment"] = key.map(changed).fillna(ch.comment)
+                for col, values in bathy.items():
+                    ch[col] = key.map(values)
+                ch.to_sql("tblPositions_Deng", con, if_exists="append", index=False, chunksize=10000)
+                result["rows"] += len(ch)
+        sol["comment"] = sol.comment.astype(object)
+        # Positions DBSCAN (step 12c rule) on the root-B pings; every solved row of the kept transmissions is copied.
+        if cfg["dbscan"]:
+            b = sol[(sol.solution == "B") & (sol.comment == SOLVED)]
+            kept, result["dbscan"] = dbscan_kept_transmissions(b[["transNo", "X", "Y", "Z", "ToA", "T01"]], cfg["dbscan"],
+                                                               cfg["gpu_dbscan"])
+            con.execute("create temp table if not exists dbscan_kept (transNo REAL primary key)")
+            con.execute("delete from temp.dbscan_kept")
+            con.executemany("insert into temp.dbscan_kept values (?)", [(t,) for t in kept])
+            con.execute("insert into tblPositions_DengDBSCAN select p.* from tblPositions_Deng p "
+                        "join temp.dbscan_kept k on cast(p.transNo as real) = k.transNo "
+                        "where p.Tag_ID = ? and p.comment = ?", (tag, SOLVED))
+            con.commit()
+        # Figures and the fish's pieces of fish_positions.csv, fish_qc.csv and the SD maps.
+        fig = cfg["figures"]
+        if fig and (not fig["tags"] or tag in fig["tags"]):
+            import fish_figures_2025 as ff
+            b = sol[sol.solution == "B"].assign(Tag_ID=tag, in_hull=np.nan)
+            p_all = ff.root_b_rows(b[b.comment.isin((SOLVED, OUTSIDE_ARRAY))])
+            p_found = p_all[p_all.comment == SOLVED]
+            part = ff.tag_part(con, tag, p_found, p_all, b[b.comment == SOLVED], fish_hull(cfg), fig["floor_m"],
+                               set(fig["products"]), Path(fig["out"]), fish_hull(cfg), cfg["shift_s"], cfg["has_kind"])
+            if part is not None:
+                pd.to_pickle(part, Path(cfg["parts"]) / ("%s.pkl" % tag))
+                result["positioned"] = int(part["positions"].x_m.notna().sum())
+        return result
+    finally:
+        con.close()
+
+
+def fish_hull(cfg):
+    hull = pd.DataFrame(cfg["hull"], index=["X_t", "Y_t", "Z_t"]).T
+    hull.index.name = "Rec_ID"
+    return hull
+
+
+def _fish_figures_worker(cfg_json, tag):
+    """Figures and pieces only, for a fish whose rows are already in tblPositions_Deng (refresh of an older piece
+    format); reads them back from the database. Returns a summary or {'error': ...}."""
+    import fish_figures_2025 as ff
+    began = time.time()
+    cfg = json.loads(cfg_json)
+    fig = cfg["figures"]
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % cfg["db"].replace("\\", "/"), uri=True, timeout=86400)
+        try:
+            p_found, p_all, solved = ff.tag_rows_from_db(con, tag)
+            part = ff.tag_part(con, tag, p_found, p_all, solved, fish_hull(cfg), fig["floor_m"], set(fig["products"]),
+                               Path(fig["out"]), fish_hull(cfg), cfg["shift_s"], cfg["has_kind"])
+        finally:
+            con.close()
+        if part is not None:
+            pd.to_pickle(part, Path(cfg["parts"]) / ("%s.pkl" % tag))
+        return {"tag": tag, "positioned": int(part["positions"].x_m.notna().sum()) if part is not None else 0,
+                "seconds": round(time.time() - began, 1)}
+    except Exception as error:
+        return {"tag": tag, "error": "%s: %s" % (type(error).__name__, error),
+                "trace": traceback.format_exc()[-3000:], "seconds": round(time.time() - began, 1)}
+
+
+def stale_fish_parts(c, settings, tags, results):
+    """Finished fish whose saved piece is missing or in an older format (figures enabled)."""
+    import fish_figures_2025 as ff
+    fig = settings["figures"]
+    if not fig:
+        return []
+    stale = []
+    for tag in tags:
+        if fig["tags"] and tag not in fig["tags"]:
+            continue
+        if "positioned" not in results.get(tag, {}):
+            continue  # no root-B fixes: never had a piece
+        f = c.work / FISH_PARTS_FOLDER / ("%s.pkl" % tag)
+        if not f.exists() or pd.read_pickle(f).get("version", 1) < ff.PARTS_VERSION:
+            stale.append(tag)
+    return stale
+
+
+def fish_products_run(c):
+    """Step 11 (per fish): export, bathymetry check, pre-median, positions DBSCAN, fish figures and CSVs."""
+    import fish_figures_2025 as ff
+    from scipy.spatial import ConvexHull
+    from jsats3d import bathymetry as bth
+    eligible, skipped = fish_eligible_tags(c)
+    if skipped:
+        print("FISH: %d tag(s) without a finished step-10 result are skipped: %s" % (len(skipped), skipped), flush=True)
+    if not eligible:
+        raise RuntimeError("check failed: no tag finished step 10")
+    settings = fish_settings(c)
+    signatures = {tag: fish_signature(c, tag, settings) for tag in eligible}
+    finished_only = getattr(c, "finished_only", False)
+    markers = (fish_markers(c, signatures, prune=not finished_only) if "tblPositions_Deng" in table_names(c.db)
+               else {})
+    if not markers and finished_only:
+        raise RuntimeError("--finished-only: no finished fish match the current settings; not rebuilding "
+                           "tblPositions_Deng in this mode (run without --finished-only for a full step 11)")
+    if not markers:
+        print("FISH: building tblPositions_Deng / tblPositions_DengDBSCAN from scratch", flush=True)
+        reset_fish_tables(c, settings)
+        if settings["bathymetry"] == "bathymetry" and settings["bathy_path"]:
+            path = lp.resolve_path(settings["bathy_path"])
+            print("Bathymetry: loading %s (CRS: %s)" % (path, settings["bathy_crs"]), flush=True)
+            bth.load_xyz(str(c.db), path, input_crs=settings["bathy_crs"])
+    else:
+        print("FISH: resuming, %d of %d tags already done (kept); %d to go"
+              % (len(markers), len(eligible), len(eligible) - len(markers)), flush=True)
+    (c.work / FISH_PARTS_FOLDER).mkdir(parents=True, exist_ok=True)
+    if settings["figures"]:
+        Path(settings["figures"]["out"]).mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect("file:%s?mode=ro" % str(c.db).replace("\\", "/"), uri=True)
+    rec_ids = list(pd.read_sql("select Rec_ID from tblReceiver", con).Rec_ID.astype(str))
+    shift_s, has_kind = ff.utc_shift_s(con), ff.has_clock_kind(con)
+    con.close()
+    cfg = dict(settings, db=str(c.db), positions=str(c.work / "positions"), parts=str(c.work / FISH_PARTS_FOLDER),
+               rec_ids=rec_ids, shift_s=shift_s, has_kind=has_kind,
+               gpu_premedian=bool(_GPU_PREMEDIAN), gpu_dbscan=bool(_GPU_DBSSCAN))
+    if settings["premedian"]["enabled"]:
+        rec = lp.query(c.db, "select Rec_ID, X_t, Y_t, Z_t from tblReceiver").set_index("Rec_ID")
+        missing = [r for r in c.receivers_3d if r not in rec.index]
+        if missing:
+            raise RuntimeError("check failed: receivers_3d not in tblReceiver: %s" % missing)
+        rec = rec.loc[c.receivers_3d, ["X_t", "Y_t", "Z_t"]].astype(float)
+        cfg["premedian_eq"] = ConvexHull(rec[["X_t", "Y_t"]].to_numpy()).equations.tolist()
+        cfg["premedian_z_min"] = float(rec.Z_t.min()) - settings["premedian"]["box_z_pad_m"]
+    cfg_json = json.dumps(cfg)
+    csvs = lambda tag: [c.work / "positions" / ("%s_solution%s.csv" % (tag, r)) for r in "AB"]
+    size = lambda tag: sum(f.stat().st_size for f in csvs(tag) if f.exists())
+
+    def on_done(tag, res):
+        if "error" in res:
+            print("FISH: %s failed: %s\n%s" % (tag, res["error"], res.get("trace", "")), flush=True)
+            delete_fish_rows(c.db, tag)
+            (c.work / FISH_PARTS_FOLDER / ("%s.pkl" % tag)).unlink(missing_ok=True)
+        else:
+            (c.work / FISH_DONE_FOLDER / ("%s.json" % tag)).write_text(
+                json.dumps({"signature": signatures[tag], "result": res}, default=str))
+
+    queue = sorted([t for t in eligible if t not in markers], key=size)
+    later = []
+    if getattr(c, "finished_only", False) and (queue or getattr(c, "fish_limit", 0)):
+        later, queue = queue, []
+        print("FISH: --finished-only: %d unfinished fish left for a later run: %s" % (len(later), later), flush=True)
+        later = later or []
+    print("FISH: %d tags, %d workers; per fish: export%s%s%s%s" % (
+        len(queue), DENG_WORKERS, ", %s check" % settings["bathymetry"] if settings["bathymetry"] else "",
+        ", pre-median" if settings["premedian"]["enabled"] else "", ", DBSCAN" if settings["dbscan"] else "",
+        ", figures" if settings["figures"] else ""), flush=True)
+    results = {tag: m["result"] for tag, m in markers.items()}
+    results.update(run_tag_processes("FISH", queue, _fish_tag_worker, lambda tag: (cfg_json, tag),
+                                     c.work / "fish_products_results", on_done, c.db.parent,
+                                     cleanup=lambda tag: delete_fish_rows(c.db, tag)))
+    done_now = [t for t in eligible if t in results and "error" not in results[t]]
+    limit = getattr(c, "fish_limit", 0)
+    if limit:
+        # --fish-limit N (with --finished-only): first N finished fish in run-file tag order
+        later = later + done_now[limit:]
+        done_now = done_now[:limit]
+        print("FISH: --fish-limit %d: outputs for %d fish (%s)" % (limit, len(done_now), ", ".join(done_now[:3]) + (
+            " ..." if len(done_now) > 3 else "")), flush=True)
+    stale = stale_fish_parts(c, settings, done_now, results)
+    if stale:
+        print("FIGS: refreshing figures and pieces of %d finished fish (new fish_positions.csv columns); rows are "
+              "read back from the database, not reloaded" % len(stale), flush=True)
+        refreshed = run_tag_processes("FIGS", sorted(stale, key=size), _fish_figures_worker,
+                                      lambda tag: (cfg_json, tag), c.work / "fish_figures_results",
+                                      lambda tag, res: None, c.db.parent)
+        for tag, res in refreshed.items():
+            if "error" in res:
+                print("FIGS: %s failed: %s\n%s" % (tag, res["error"], res.get("trace", "")), flush=True)
+                results[tag] = dict(results[tag], error="figure refresh: %s" % res["error"])
+    failed = {t: r["error"] for t, r in results.items() if "error" in r}
+    done = [t for t in done_now if t not in failed]
+    if failed:
+        print("FISH WARNING: %d tag(s) failed: %s" % (len(failed), list(failed.items())[:3]), flush=True)
+        if not done:
+            raise RuntimeError("FISH failed for every tag")
+    # Combine the per-fish pieces.
+    notes = {"tags": len(done), "skipped_step10": skipped, "failed": failed,
+             "rows": sum(results[t]["rows"] for t in done), "solved": sum(results[t]["solved"] for t in done)}
+    if settings["bathymetry"]:
+        totals = {}
+        for t in done:
+            for k, v in results[t].get("bathymetry", {}).items():
+                totals[k] = totals.get(k, 0) + v
+        notes["bathymetry"] = totals
+    if settings["dbscan"]:
+        notes["dbscan_transmissions_kept"] = sum(results[t].get("dbscan", {}).get("kept", 0) for t in done)
+        notes["dbscan_transmissions"] = sum(results[t].get("dbscan", {}).get("transmissions", 0) for t in done)
+    if settings["premedian"]["enabled"]:
+        notes["premedian"] = write_premedian_audit(c, [results[t].get("premedian") for t in done], notes["rows"],
+                                                   settings["premedian"])
+    if settings["figures"]:
+        order = [t for t in ff.TAG_ORDER if t in done] + sorted(set(done) - set(ff.TAG_ORDER))
+        parts = [pd.read_pickle(c.work / FISH_PARTS_FOLDER / ("%s.pkl" % t)) for t in order
+                 if (c.work / FISH_PARTS_FOLDER / ("%s.pkl" % t)).exists()]
+        if parts:
+            con = sqlite3.connect("file:%s?mode=ro" % str(c.db).replace("\\", "/"), uri=True)
+            rec_all = pd.read_sql("select * from tblReceiver", con).set_index("Rec_ID")
+            con.close()
+            table = ff.finish_outputs(Path(settings["figures"]["out"]), [p["positions"] for p in parts],
+                                      [p["qc"] for p in parts if p["qc"] is not None], [p["sd"] for p in parts],
+                                      rec_all, list(settings["hull"]), c.run_file)
+            notes["fish_positions_rows"], notes["positioned"] = len(table), int(table.x_m.notna().sum())
+    if failed:
+        raise RuntimeError("FISH: %d tag(s) failed (%s); rerun to retry them (finished tags are kept)"
+                           % (len(failed), ", ".join(failed)))
+    if later:
+        # Outputs cover the finished fish only; the step stays not-done so a normal run adds the rest and recombines.
+        notes["left_for_later"] = later
+        print("FISH: combined outputs written for %d finished fish; %d fish left for a later run (rerun without "
+              "--finished-only to add them)" % (len(done), len(later)), flush=True)
+    else:
+        (c.work / FISH_DONE_FOLDER / "_combined.json").write_text(
+            json.dumps({"tags": sorted(eligible), "settings": settings, "parts_version": ff.PARTS_VERSION}))
+    return notes
+
+
+def write_premedian_audit(c, audits, total_rows, s):
+    """tblPreMedianFilter from the per-fish pre-median audits (per tag/root, per receiver, all)."""
+    rows, receivers = [], {}
+    for a in audits:
+        if not a:
+            continue
+        rows.extend(a["tag_root"])
+        for r, v in a["receiver"].items():
+            receivers[r] = [x + y for x, y in zip(receivers.get(r, [0, 0, 0, 0]), v)]
+    for r in sorted(receivers):
+        found, box, outlier, unsupported = receivers[r]
+        rows.append({"scope": "receiver", "Tag_ID": None, "solution": None, "Rec_ID": r, "found_before": found,
+                     "box": box, "outlier": outlier, "unsupported": unsupported,
+                     "kept_transmissions": None, "transmissions_before": None})
+    summary = pd.DataFrame(rows)
+    tag_rows = summary[summary.scope == "tag_root"] if len(summary) else summary
+    totals = {k: int(tag_rows[k].sum()) if len(tag_rows) else 0 for k in ("found_before", "box", "outlier", "unsupported")}
+    summary = pd.concat([summary, pd.DataFrame([dict(scope="all", **totals)])], ignore_index=True)
+    summary["rejected_share"] = (summary.box + summary.outlier + summary.unsupported) / summary.found_before.clip(lower=1)
+    summary["total_rows"] = total_rows
+    summary["rejected"] = totals["box"] + totals["outlier"] + totals["unsupported"]
+    summary["settings"] = json.dumps(s)
+    con = sqlite3.connect(c.db, timeout=86400)
+    summary.to_sql("tblPreMedianFilter", con, if_exists="replace", index=False)
+    con.commit()
+    con.close()
+    print("PRE-MEDIAN FILTER: %d of %d found solutions rejected (box %d, epoch outlier %d, unsupported %d); settings %s"
+          % (summary.rejected.iloc[0], totals["found_before"], totals["box"], totals["outlier"], totals["unsupported"], s),
+          flush=True)
+    return dict(totals, rejected=int(summary.rejected.iloc[0]))
 
 
 def positions_2d_done(c):
@@ -1206,22 +1617,6 @@ def positions_2d_run(c):
         raise RuntimeError("check failed: tblPositions_Deng2D has no solutions")
     notes["solution_found"] = found
     return notes
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def plot_drag_done(c):
@@ -1278,10 +1673,6 @@ def positions_dbscan_enabled(c):
     return bool(c._positioning.get("positions_dbscan", False))
 
 
-def positions_dbscan_done(c):
-    return not positions_dbscan_enabled(c) or "tblPositions_DengDBSCAN" in table_names(c.db)
-
-
 def ping_acceleration(t, xy, gap_s):
     """Horizontal acceleration (m/s^2) at each ping from the pings before and after it; NaN at the ends and across gaps over gap_s."""
     a = np.full(len(t), np.nan)
@@ -1294,81 +1685,6 @@ def ping_acceleration(t, xy, gap_s):
     accel = np.linalg.norm(v2 - v1, axis=1) / (0.5 * (dt1 + dt2))
     a[1:-1][ok] = accel[ok]
     return a
-
-
-def positions_dbscan_run(c):
-    """Optional screen of root-B pings; keeps every root row of the transmissions that fall in a cluster.
-    [positioning] dbscan_mode 'distance' (default): DBSCAN on per-transmission XY.
-    'acceleration': DBSCAN on XY, depth * dbscan_depth_weight and horizontal acceleration * dbscan_accel_scale (m per m/s^2).
-    
-    Uses GPU-accelerated DBSCAN (cuML) on DGX Spark when available; falls back to sklearn on CPU.
-    """
-    if not positions_dbscan_enabled(c):
-        return {"skipped": "positions_dbscan = false (legacy steps unchanged)"}
-    
-    # Select DBSCAN backend: cuML GPU > sklearn CPU
-    if _GPU_DBSSCAN:
-        try:
-            from cuml.cluster import DBSCAN as GpuDBSCAN
-            _DBSCAN = GpuDBSCAN
-            _backend = "cuml-gpu"
-        except ImportError:
-            from sklearn.cluster import DBSCAN as CpuDBSCAN
-            _DBSCAN = CpuDBSCAN
-            _backend = "sklearn-cpu"
-    else:
-        from sklearn.cluster import DBSCAN as CpuDBSCAN
-        _DBSCAN = CpuDBSCAN
-        _backend = "sklearn-cpu"
-    
-    pos_cfg = c._positioning
-    mode = str(pos_cfg.get("dbscan_mode", "distance")).lower()
-    if mode not in ("distance", "acceleration"):
-        raise ValueError("dbscan_mode must be 'distance' or 'acceleration', got %r" % mode)
-    eps = float(pos_cfg.get("dbscan_eps_m", 8.0 if mode == "acceleration" else 5.0))
-    min_samples = int(pos_cfg.get("dbscan_min_samples", 5))
-    accel_scale = float(pos_cfg.get("dbscan_accel_scale", 5.0))
-    depth_weight = float(pos_cfg.get("dbscan_depth_weight", 1.0))
-    gap_s = float(pos_cfg.get("dbscan_accel_gap_s", 12.0))
-    # Only the columns the screen needs (the full table can hold tens of millions of rows - 100-fish run MemoryError).
-    root = lp.query(c.db, "select Tag_ID, transNo, X, Y, Z, ToA, T01 from tblPositions_Deng "
-                          "where comment = 'solution found' and solution = 'B'")
-    if mode == "acceleration":
-        if "T01" not in root:
-            raise ValueError("acceleration mode needs T01 in tblPositions_Deng")
-        root = root.assign(**{col: pd.to_numeric(root[col], errors="coerce") for col in ("X", "Y", "Z", "ToA", "T01")})
-        root = root.assign(t0=root.ToA - root.T01)
-        root = root[np.isfinite(root[["X", "Y", "Z", "t0"]]).all(axis=1) & root[["X", "Y", "Z"]].abs().lt(1000).all(axis=1)]
-    kept, notes = [], {}
-    # With the pre-median filter on, the ping position is the median of the surviving solutions (robust); otherwise
-    # the original mean (unchanged behaviour).
-    agg = "median" if premedian_settings(c)["enabled"] else "mean"
-    for tag, rows in root.groupby("Tag_ID"):
-        if mode == "distance":
-            ping = rows.groupby("transNo")[["X", "Y"]].agg(agg)
-            features = ping.to_numpy(dtype=float)
-        else:
-            ping = rows.groupby("transNo").agg(X=("X", agg), Y=("Y", agg), Z=("Z", agg), t0=("t0", "median")).sort_values("t0")
-            accel = ping_acceleration(ping.t0.to_numpy(), ping[["X", "Y"]].to_numpy(), gap_s)
-            accel = np.where(np.isnan(accel), np.nanmedian(accel) if np.isfinite(accel).any() else 0.0, accel)
-            features = np.column_stack([ping.X, ping.Y, depth_weight * ping.Z, accel_scale * accel])
-        labels = _DBSCAN(eps=eps, min_samples=min_samples).fit_predict(features)
-        kept_trans = set(ping.index[labels != -1])
-        notes[tag] = {"mode": mode, "transmissions": int(len(ping)), "kept": int(len(kept_trans)), "eps_m": eps, "min_samples": min_samples}
-        kept.extend((tag, float(t)) for t in kept_trans)
-    del root
-    # Copy every 'solution found' row (both roots, all columns) of the kept transmissions inside SQLite.
-    con = sqlite3.connect(c.db)
-    con.execute("drop table if exists temp.dbscan_kept")
-    con.execute("create temp table dbscan_kept (Tag_ID TEXT, transNo REAL, primary key (Tag_ID, transNo))")
-    con.executemany("insert into temp.dbscan_kept values (?, ?)", kept)
-    con.execute("drop table if exists tblPositions_DengDBSCAN")
-    con.execute("create table tblPositions_DengDBSCAN as select p.* from tblPositions_Deng p "
-                "join temp.dbscan_kept k on p.Tag_ID = k.Tag_ID and cast(p.transNo as real) = k.transNo "
-                "where p.comment = 'solution found'")
-    con.commit()
-    con.close()
-    return {"backend": _backend, "notes": notes}
 
 
 def plot_dbscan_folder(c):
@@ -1404,14 +1720,15 @@ STEPS = [("prepare", "1b", prepare_done, prepare_run), ("clock_jumps", "1c", clo
          ("deep_clocks", "7", deep_clocks_done, deep_clocks_run),
          ("fish_multipath", "8", fish_multipath_done, fish_multipath_run),
          ("speed_of_sound", "9", speed_of_sound_done, speed_of_sound_run),
-         ("positions", "10", positions_done, positions_run), ("export", "11", export_done, export_run),
-         ("bathymetry_check", "11b", bathymetry_check_done, bathymetry_check_run),
-         ("premedian", "11c", premedian_done, premedian_run),
+         ("positions", "10", positions_done, positions_run),
+         ("fish_products", "11", fish_products_done, fish_products_run),
          ("positions_2d", "12b", positions_2d_done, positions_2d_run),
          ("plot_drag", "13", plot_drag_done, plot_drag_run),
          ("plot_drag_2d", "13c", plot_drag_2d_done, plot_drag_2d_run),
-         ("positions_dbscan", "12c", positions_dbscan_done, positions_dbscan_run),
          ("plot_drag_dbscan", "13b", plot_drag_dbscan_done, plot_drag_dbscan_run)]
+# Former whole-table steps, now done per fish inside fish_products (old names still work for --only/--from/--to).
+STEP_ALIASES = {"export": "fish_products", "bathymetry_check": "fish_products", "premedian": "fish_products",
+                "positions_dbscan": "fish_products"}
 
 
 # ----------------------------------------------------------------------------------------------- driver
@@ -1494,7 +1811,11 @@ def build_context(args):
                    if merged_pos.get("deng_surface", False) else [])  # static only; CFD floats never targets
     deng_tags = {r: lp.query(db, "select Tag_ID from tblReceiver where Rec_ID = ?", (r,)).Tag_ID.iloc[0] for r in deng}
     drag_plots = not getattr(args, "no_drag_plots", False)
-    return SimpleNamespace(run=run, paths=paths, db=db, work=work, surface=surface, deep=deep, receivers_3d=receivers_3d,
+    finished_only = bool(getattr(args, "finished_only", False))
+    fish_limit = int(getattr(args, "fish_limit", 0) or 0)
+    if fish_limit and not finished_only:
+        raise SystemExit("--fish-limit needs --finished-only")
+    return SimpleNamespace(run=run, paths=paths, run_file=lp.resolve_path(args.run_file), db=db, work=work, surface=surface, deep=deep, receivers_3d=receivers_3d,
                            receivers_2d=list(merged_pos.get("receivers_2d") or []),
                            fixed_z_2d=dict(merged_pos.get("fixed_z_2d_by_tag") or {}),
                            review=lp.REPO / "output" / "2025_review" / db.stem,
@@ -1502,7 +1823,7 @@ def build_context(args):
                            reference_2d=[r for r in (merged_pos.get("receivers_2d") or receivers_3d) if r not in deep],
                            tags=tags, deng=deng, deng_tags=deng_tags,
                            window_start=str(study["synch_time_start"]), window_end=str(study["synch_time_end"]),
-                           drag_plots=drag_plots,
+                           drag_plots=drag_plots, finished_only=finished_only, fish_limit=fish_limit,
                            _positioning=merged_pos, _ats=merged_ats, _time_bans=time_bans,
                            _gpu_flags={"available": _GPU_AVAILABLE, "premedian": _GPU_PREMEDIAN,
                                        "dbscan": _GPU_DBSSCAN, "parallel_deng": _PARALLEL_DENGG})
@@ -1558,8 +1879,14 @@ def main(argv=None):
     parser.add_argument("--init-from", metavar="DB", help="what-if: create --db as a reset copy of DB (derived tables dropped, config receivers)")
     parser.add_argument("--swap", nargs=2, action="append", metavar=("REC_A", "REC_B"), help="with --init-from: exchange two hydrophone positions")
     parser.add_argument("--no-drag-plots", action="store_true", help="skip drag plot steps (12, 12b, 12c)")
+    parser.add_argument("--finished-only", action="store_true",
+                        help="fish_products: combine outputs for fish already finished; leave unfinished fish for later")
+    parser.add_argument("--fish-limit", type=int, default=0, metavar="N",
+                        help="with --finished-only: outputs for the first N finished fish (run-file tag order) only")
     args = parser.parse_args(argv)
     names = [s[0] for s in STEPS]
+    args.only = [STEP_ALIASES.get(n, n) for n in args.only] if args.only else args.only
+    args.first, args.last = (STEP_ALIASES.get(n, n) if n else n for n in (args.first, args.last))
     if args.list:
         for name, label, _, run in STEPS:
             print("%-15s step %-4s %s" % (name, label, (run.__doc__ or "").strip().splitlines()[0]))

@@ -510,3 +510,67 @@ def check_positions_simple(db_path, water_column=False):
         conn.close()
 
     return n_total
+
+
+# ----------------------------------------------------------------------------------------- per-chunk check
+# The same classification as check_positions (mode 'bathymetry') and the WSEL-only branch of check_positions_simple
+# (mode 'wsel'), applied to arrays instead of the whole table, so one tag's solutions can be checked before they are
+# loaded (2025 pipeline per-tag step). Rows that are not 'solution found' are not checked (columns stay NULL).
+
+def water_column_context(db_path, mode, wsel_tolerance_m=0.05):
+    """Inputs for classify_solutions (None when mode 'wsel' has no WSEL data, as check_positions_simple skips).
+    mode: 'bathymetry' (needs tblBathymetry) or 'wsel'."""
+    conn = sqlite3.connect(str(db_path), timeout=600)
+    try:
+        ctx = {"mode": mode, "tolerance": wsel_tolerance_m}
+        if mode == "bathymetry":
+            bathy = np.array(conn.execute("SELECT X, Y, Z FROM tblBathymetry").fetchall(), dtype=np.float64)
+            if not len(bathy):
+                raise ValueError("tblBathymetry is empty")
+            ctx["tree"], ctx["bathy_z"] = cKDTree(bathy[:, :2]), bathy[:, 2]
+            recs = conn.execute("SELECT Rec_ID, X_t, Y_t, Z_t, easting, northing FROM tblReceiver").fetchall()
+            ctx["has_receiver"] = bool(recs)
+            if recs:
+                east = np.array([float(r[4]) for r in recs])
+                north = np.array([float(r[5]) for r in recs])
+                ctx["dx"] = np.mean(east - np.array([float(r[1]) for r in recs]))
+                ctx["dy"] = np.mean(north - np.array([float(r[2]) for r in recs]))
+            else:
+                ctx["dx"] = ctx["dy"] = 0.0
+            wsel_cols = {r[1] for r in conn.execute("PRAGMA table_info(tblWSEL)").fetchall()}
+            sql = ("SELECT seconds, WSEL FROM tblWSEL ORDER BY seconds" if "seconds" in wsel_cols else
+                   "SELECT CAST(strftime('%s', timeStamp) AS REAL), WSEL FROM tblWSEL ORDER BY timeStamp")
+        elif mode == "wsel":
+            sql = "SELECT CAST(strftime('%s', timeStamp) AS REAL), WSEL FROM tblWSEL ORDER BY timeStamp"
+            ctx["z_floor"] = float(conn.execute("SELECT MIN(Z_t) FROM tblReceiver").fetchone()[0]) - 4.0
+        else:
+            raise ValueError("mode must be 'bathymetry' or 'wsel', got %r" % mode)
+        rows = conn.execute(sql).fetchall()
+        if mode == "wsel" and not rows:
+            print("  No WSEL data; cannot apply water column check")
+            return None
+        ctx["wsel_t"] = np.array([float(r[0]) for r in rows], dtype=np.float64)
+        ctx["wsel_z"] = np.array([float(r[1]) for r in rows], dtype=np.float64)
+        return ctx
+    finally:
+        conn.close()
+
+
+def classify_solutions(ctx, x, y, z, toa):
+    """(bathymetry_check, bathy_z, wsel_at_time) arrays for solved positions; NaN = NULL."""
+    x, y, z, toa = (np.asarray(v, dtype=np.float64) for v in (x, y, z, toa))
+    if ctx["mode"] == "bathymetry":
+        _, idx = ctx["tree"].query(np.column_stack([x + ctx["dx"], y + ctx["dy"]]), k=1)
+        bathy_z = ctx["bathy_z"][idx]
+        wsel = np.interp(toa, ctx["wsel_t"], ctx["wsel_z"]) if len(ctx["wsel_t"]) else np.full(len(z), np.nan)
+        above = ~np.isnan(wsel) & (z > wsel + ctx["tolerance"])
+        below = ctx["has_receiver"] & (z < bathy_z + ctx["tolerance"]) & ~above
+        checks = np.full(len(z), "pass", dtype=object)
+        checks[above] = "rejected_above_wsel"
+        checks[below] = "rejected_below_bathy"
+        return checks, bathy_z, wsel
+    wsel = np.interp(toa, ctx["wsel_t"], ctx["wsel_z"])
+    above = z > wsel
+    rejected = above | (z < ctx["z_floor"])
+    checks = np.where(rejected, np.where(above, "rejected_above_wsel", "rejected_below_floor"), "pass").astype(object)
+    return checks, np.full(len(z), np.nan), wsel
