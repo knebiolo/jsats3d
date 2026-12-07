@@ -2202,20 +2202,22 @@ class position():
                     sol_no += 1
                     continue
                 
-                # If Z is outside the water column, use median receiver depth and re-solve X,Y.
-                # For horizontal arrays, Z is poorly constrained - the median receiver depth
-                # is a better prior than clamping to the surface/seafloor bounds.
-                if Z > z_max or Z < z_min:
+                # If Z is significantly outside the water column (>2m), use median
+                # receiver depth and re-solve X,Y. Slight excursions (<=2m) are clamped.
+                if Z > z_max + 2.0 or Z < z_min - 2.0:
                     Z = z_median
-                    # Re-solve: 2*dx*X + 2*dy*Y - 2*tau*f - tau^2*c^2 = b - 2*dz*Z
-                    A4 = A[:, [0, 1, 3, 4]]  # [2*dx, 2*dy, -2*tau, -tau^2]
-                    b4 = b - A[:, 2] * Z  # subtract 2*dz*Z from b
+                    A4 = A[:, [0, 1, 3, 4]]
+                    b4 = b - A[:, 2] * Z
                     try:
                         u4 = np.linalg.lstsq(A4, b4, rcond=None)[0]
                         X, Y, f, c_sq = u4
                         c = np.sqrt(max(c_sq, 0))
                     except np.linalg.LinAlgError:
-                        pass  # keep original solution if re-solve fails
+                        pass
+                elif Z > z_max:
+                    Z = z_max
+                elif Z < z_min:
+                    Z = z_min
                 
                 # Verify: check residuals (mean residual in m^2)
                 predicted_b = A @ np.array([X, Y, Z, f, c_sq])
@@ -2246,7 +2248,7 @@ class position():
                 r2 = used_recs[2] if len(used_recs) > 2 else ''
                 r3 = used_recs[3] if len(used_recs) > 3 else ''
                 pending['B'].append((transNo, 'B', ref_rec, r1, r2, r3,
-                                     X, Y, Z, ref_time, ref_time, 'solution found', in_hull))
+                                     X, Y, Z, ref_time, 0.0, 'solution found', in_hull))
                 
                 sol_no += 1
                 
