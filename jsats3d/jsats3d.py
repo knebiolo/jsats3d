@@ -2239,16 +2239,13 @@ class position():
                 distances = xy1 @ self.convex_hull.equations.T
                 in_hull = bool(np.all(distances <= 1e-12))
                 
-                # Assign to A (inside hull) or B (outside hull)
+                # All Chan solutions go to Root B (same as Deng's physically-valid root).
+                # The in_hull column still tracks whether the position is inside the array.
                 r1 = used_recs[1] if len(used_recs) > 1 else ''
                 r2 = used_recs[2] if len(used_recs) > 2 else ''
                 r3 = used_recs[3] if len(used_recs) > 3 else ''
-                if in_hull:
-                    pending['A'].append((transNo, 'A', ref_rec, r1, r2, r3,
-                                         X, Y, Z, ref_time, ref_time, 'solution found', in_hull))
-                else:
-                    pending['B'].append((transNo, 'B', ref_rec, r1, r2, r3,
-                                         X, Y, Z, ref_time, ref_time, 'solution found', in_hull))
+                pending['B'].append((transNo, 'B', ref_rec, r1, r2, r3,
+                                     X, Y, Z, ref_time, ref_time, 'solution found', in_hull))
                 
                 sol_no += 1
                 
