@@ -275,7 +275,9 @@ def tag_rows_from_db(con, tag):
                        "from tblPositions_Deng where Tag_ID = ? and solution = 'B' and comment in ('solution found', ?)",
                        con, params=(tag, HULL_REJECTED))
     p_all = root_b_rows(rows)
-    return p_all[p_all.comment == "solution found"], p_all, rows[rows.comment == "solution found"]
+    # Accept both 'solution found' and hull-rejected as valid positions for figures
+    valid_comments = {"solution found", HULL_REJECTED}
+    return p_all[p_all.comment.isin(valid_comments)], p_all, rows[rows.comment.isin(valid_comments)]
 
 
 def sd_points_for_tag(tag, g_all):

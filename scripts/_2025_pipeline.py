@@ -84,6 +84,7 @@ DENG_START_SPACING_S = 10  # pause after starting a tag so its memory shows befo
 DENG_DONE_FOLDER = "positions_done"  # per-tag markers: step 10 resumes, skipping tags an earlier run finished
 POST_DENGBATCH = 50        # fish per batch for pre-median / DBSCAN / export
 GPU_ENABLED = True         # global on/off; individual features check their own availability
+USE_CHAN_METHOD = True     # use Chan's method (O(n^3)) instead of Deng (O(C(n,4))) for positioning
 
 # Runtime feature flags (set by build_context based on hardware + config)
 _GPU_AVAILABLE = False     # True only if GPU hardware + PyTorch both present
@@ -141,7 +142,7 @@ def _deng_worker(db_path, tag, receivers_3d, out_folder, figures_folder, time_ba
                     "seconds": round(_time.time() - began, 1)}
         n_trans = int(pos.tag_data.transNo.nunique())
         n_det = len(pos.tag_data)
-        pos.Deng(stream=True)  # rows go straight to the CSVs: a large fish no longer holds its whole table in memory
+        pos.Chan(stream=True) if USE_CHAN_METHOD else pos.Deng(stream=True)  # rows go straight to the CSVs
         rows, comments = pos.DengSolution_rows, pos.DengSolution_comments
         A = int(comments["A"].get("solution found", 0))
         B = int(comments["B"].get("solution found", 0))
@@ -853,11 +854,15 @@ def resume_deng(c, out, signatures):
 
 
 def positions_run(c):
-    """Step 10: Deng for each fish tag with the configured 3D receivers (roots A and B written per tag).
+    """Step 10: Chan's method for each fish tag with the configured 3D receivers (roots A and B written per tag).
     
     Uses 16-core parallel Deng on DGX Spark when hardware is available.
     Falls back to serial Deng on machines without enough cores.
     """
+    # Wire Chan's method into legacy_pipeline when enabled
+    if USE_CHAN_METHOD:
+        lp._USE_CHAN = True
+    
     import multiprocessing as _mp
     
     out = c.work / "positions"
@@ -966,7 +971,7 @@ def positions_run(c):
                 pos.tag_data, note["deep_swapped"] = cap_receivers(pos.tag_data, s["max_receivers"],
                                                                    c.deep if s["keep_deep"] else ())
             t = time.time()
-            pos.Deng()
+            pos.Chan() if USE_CHAN_METHOD else pos.Deng()
             note["deng_s"] = round(time.time() - t, 1)
             note["A_found"] = int((pos.DengSolutionA_unfiltered.comment == "solution found").sum())
             note["B_found"] = int((pos.DengSolutionB_unfiltered.comment == "solution found").sum())
@@ -1060,7 +1065,13 @@ def premedian_reasons(pos, s, eq, z_min, pairwise):
         ties = np.flatnonzero(n == n.max())
         best = ties[np.argmin([d2[i][near[i]].sum() for i in ties])]
         inside = near[best]
-        if sets.loc[g.index[inside]].nunique() < s["min_sets"]:
+        inside_sets = sets.loc[g.index[inside]]
+        n_sets = inside_sets.nunique()
+        # Deng produces multiple 4-receiver combos per transmission -> multiple solutions
+        # per group -> min_sets cross-validates against clock artifacts. Chan produces
+        # exactly ONE all-receiver least-squares solution per transmission -> single
+        # solution per group -> min_sets is inapplicable (no combos to cross-validate).
+        if len(g) > 1 and n_sets < s["min_sets"]:
             reason[g.index] = PREMEDIAN_UNSUPPORTED
         else:
             reason[g.index[~inside]] = PREMEDIAN_OUTLIER

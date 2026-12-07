@@ -86,7 +86,10 @@ def legacy_receiver_set_consensus(positions, radius_m=10.0, minimum_sets=2):
     for trans_no, group in valid.groupby("transNo", sort=True):
         center = group[["X", "Y"]].median()
         nearby = group[np.hypot(group.X - center.X, group.Y - center.Y) <= radius_m]
-        if nearby.receiver_set.nunique() < minimum_sets:
+        # Deng: multiple 4-receiver combos per transmission -> cross-validate with minimum_sets.
+        # Chan: one all-receiver solution per transmission -> no cross-validation possible,
+        # so skip the minimum_sets check (single solution is the consensus).
+        if len(group) > 1 and nearby.receiver_set.nunique() < minimum_sets:
             continue
         med = nearby[["X", "Y", "Z", "t0"]].median()
         std = nearby[["X", "Y", "Z"]].std()

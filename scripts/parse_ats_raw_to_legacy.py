@@ -328,13 +328,8 @@ def _fast_timestamp(value):
             return None
 
 
-def parse_detections(path, receiver_name, receiver_type, tags=None, start=None, end=None, config_offset=None,
-                     connection=None, insert_sql=None, batch_size=100_000):
-    """Parse detections from an ATS raw file.
-    
-    If connection/insert_sql are provided, rows are written incrementally (memory-efficient).
-    Otherwise returns rows as tuples for backward compatibility.
-    """
+def parse_detections(path, receiver_name, receiver_type, tags=None, start=None, end=None, config_offset=None):
+    """Return legacy detection rows as tuples in DETECTION_DB_COLUMNS order."""
     metadata = read_file_metadata(path)
     if metadata["FileFormatVersion"] != "2.0":
         raise ValueError("Unsupported File Format Version in %s: %s" % (path, metadata["FileFormatVersion"]))
@@ -346,217 +341,98 @@ def parse_detections(path, receiver_name, receiver_type, tags=None, start=None, 
     serial = metadata["SerialNumber"]
     path_str = str(path)
     keep_all = tags is None
+    rows = []
     gps_count = 0
     clock_count = 0
     previous_offset = None
     gps_ts = gps_lat = gps_lon = None
-    
-    # Streaming mode: write to DB incrementally to avoid OOM on large files
-    if connection is not None and insert_sql is not None:
-        cursor = connection.cursor()
-        batch = []
-        detections = 0
-        with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
-            for source_row, values in enumerate(csv.reader(stream), start=1):
-                if len(values) < 13:
-                    continue
-                raw_tag = values[TAG_IDX].strip()
-                if raw_tag == "GPS Fix" or raw_tag == "GPS Clock":
-                    timestamp = _fast_timestamp(values[DT_IDX])
-                    if timestamp is None:
-                        continue
-                    gps_lat, gps_lon = parse_gps_coordinates(values[INTERNAL_IDX])
-                    gps_ts = timestamp
-                    gps_count += 1
-                    continue
-                if len(raw_tag) >= 7 and raw_tag[:3] == "G72":
-                    parsed_tag = raw_tag[3:7]
-                else:
-                    parsed_tag = raw_tag
-                if not keep_all and parsed_tag not in tags:
-                    continue
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
+        for source_row, values in enumerate(csv.reader(stream), start=1):
+            if len(values) < 13:
+                continue
+            raw_tag = values[TAG_IDX].strip()
+            if raw_tag == "GPS Fix" or raw_tag == "GPS Clock":
                 timestamp = _fast_timestamp(values[DT_IDX])
                 if timestamp is None:
                     continue
-                study_time = timestamp + shift
-                if start is not None and study_time < start:
-                    continue
-                if end is not None and study_time > end:
-                    continue
-                internal = parse_internal(values[INTERNAL_IDX], timestamp)
-                if internal is None:
-                    continue
-                offset = internal["InternalOffset"]
-                offset_changed = previous_offset is not None and offset != previous_offset
-                previous_offset = offset
-                counter_restart = internal["InternalCounter"] in ("000", "001")
-                reasons = []
-                if offset_changed:
-                    reasons.append("offset_change")
-                if counter_restart:
-                    reasons.append("counter_restart")
-                if internal["ClockStatusMarker"]:
-                    reasons.append("status_marker")
-                if internal["OneSecondAdjustmentEvidence"]:
-                    reasons.append("one_second_adjustment_evidence")
-                event = 1 if reasons else 0
-                clock_count += event
-                signal = _fast_number(values[SIGSTR_IDX])
-                batch.append((
-                    study_time.strftime("%Y-%m-%d %H:%M:%S.%f"),
-                    (study_time - EPOCH).total_seconds(),
-                    receiver_name, receiver_type, firmware, file_format, serial,
-                    path_str, source_row, values[INTERNAL_IDX].strip(),
-                    internal["InternalGroup1"], internal["InternalGroup2"],
-                    internal["InternalGroup3"], internal["InternalFlag"],
-                    internal["InternalCounter"], internal["InternalOffset"],
-                    internal["InternalStatus"], internal["InternalCounterValue"],
-                    internal["InternalOffsetValue"],
-                    internal["InternalPositionDifferenceSeconds"],
-                    1 if internal["OneSecondAdjustmentEvidence"] else 0,
-                    1 if internal["ClockStatusMarker"] else 0,
-                    parsed_tag, None, signal, None, None, 1, None, None, "raw",
-                    event, signal, _fast_number(values[TEMP_IDX]),
-                    _fast_number(values[PRESSURE_IDX]), _fast_number(values[TILT_IDX]),
-                    _fast_number(values[VBATT_IDX]), values[BITPERIOD_IDX].strip(),
-                    _fast_number(values[THRESHOLD_IDX]),
-                    1 if offset_changed else 0, 1 if counter_restart else 0,
-                    ";".join(reasons),
-                    gps_ts.strftime("%Y-%m-%d %H:%M:%S+00:00") if gps_ts else None,
-                    gps_lat, gps_lon,
-                    timestamp.strftime("%Y-%m-%d %H:%M:%S.%f"), receiver_offset, shift_hours, offset_source,
-                ))
-                detections += 1
-                if len(batch) >= batch_size:
-                    cursor.executemany(insert_sql, batch)
-                    batch = []
-        # Flush remaining
-        if batch:
-            cursor.executemany(insert_sql, batch)
-        connection.commit()
-        return detections, gps_count, clock_count
-    else:
-        # Legacy mode: collect all rows in memory (backward compat)
-        rows = []
-        detections = 0
-        with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
-            for source_row, values in enumerate(csv.reader(stream), start=1):
-                if len(values) < 13:
-                    continue
-                raw_tag = values[TAG_IDX].strip()
-                if raw_tag == "GPS Fix" or raw_tag == "GPS Clock":
-                    timestamp = _fast_timestamp(values[DT_IDX])
-                    if timestamp is None:
-                        continue
-                    gps_lat, gps_lon = parse_gps_coordinates(values[INTERNAL_IDX])
-                    gps_ts = timestamp
-                    gps_count += 1
-                    continue
-                if len(raw_tag) >= 7 and raw_tag[:3] == "G72":
-                    parsed_tag = raw_tag[3:7]
-                else:
-                    parsed_tag = raw_tag
-                if not keep_all and parsed_tag not in tags:
-                    continue
-                timestamp = _fast_timestamp(values[DT_IDX])
-                if timestamp is None:
-                    continue
-                study_time = timestamp + shift
-                if start is not None and study_time < start:
-                    continue
-                if end is not None and study_time > end:
-                    continue
-                internal = parse_internal(values[INTERNAL_IDX], timestamp)
-                if internal is None:
-                    continue
-                offset = internal["InternalOffset"]
-                offset_changed = previous_offset is not None and offset != previous_offset
-                previous_offset = offset
-                counter_restart = internal["InternalCounter"] in ("000", "001")
-                reasons = []
-                if offset_changed:
-                    reasons.append("offset_change")
-                if counter_restart:
-                    reasons.append("counter_restart")
-                if internal["ClockStatusMarker"]:
-                    reasons.append("status_marker")
-                if internal["OneSecondAdjustmentEvidence"]:
-                    reasons.append("one_second_adjustment_evidence")
-                event = 1 if reasons else 0
-                clock_count += event
-                signal = _fast_number(values[SIGSTR_IDX])
-                rows.append((
-                    study_time.strftime("%Y-%m-%d %H:%M:%S.%f"),
-                    (study_time - EPOCH).total_seconds(),
-                    receiver_name, receiver_type, firmware, file_format, serial,
-                    path_str, source_row, values[INTERNAL_IDX].strip(),
-                    internal["InternalGroup1"], internal["InternalGroup2"],
-                    internal["InternalGroup3"], internal["InternalFlag"],
-                    internal["InternalCounter"], internal["InternalOffset"],
-                    internal["InternalStatus"], internal["InternalCounterValue"],
-                    internal["InternalOffsetValue"],
-                    internal["InternalPositionDifferenceSeconds"],
-                    1 if internal["OneSecondAdjustmentEvidence"] else 0,
-                    1 if internal["ClockStatusMarker"] else 0,
-                    parsed_tag, None, signal, None, None, 1, None, None, "raw",
-                    event, signal, _fast_number(values[TEMP_IDX]),
-                    _fast_number(values[PRESSURE_IDX]), _fast_number(values[TILT_IDX]),
-                    _fast_number(values[VBATT_IDX]), values[BITPERIOD_IDX].strip(),
-                    _fast_number(values[THRESHOLD_IDX]),
-                    1 if offset_changed else 0, 1 if counter_restart else 0,
-                    ";".join(reasons),
-                    gps_ts.strftime("%Y-%m-%d %H:%M:%S+00:00") if gps_ts else None,
-                    gps_lat, gps_lon,
-                    timestamp.strftime("%Y-%m-%d %H:%M:%S.%f"), receiver_offset, shift_hours, offset_source,
-                ))
-                detections += 1
-        return rows, gps_count, clock_count
-
-
-def _parse_worker(tasks, tags=None, start=None, end=None, db_path=None):
-    """Process multiple files. Uses one temp DB per worker to avoid SQLite lock contention.
-    
-    Each worker gets a batch of files (tasks) and writes all to one temp DB.
-    Returns (detections_total, gps_total, clock_total, error, tmp_path).
-    """
-    import tempfile
-    if not tasks:
-        return 0, 0, 0, None, None
-    try:
-        # One temp DB per worker — handles all its files
-        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False, dir=str(Path(db_path).parent))
-        tmp.close()
-        conn = sqlite3.connect(tmp.name, timeout=60.0)
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = OFF")
-        conn.execute("PRAGMA cache_size = -500000")  # ~500 MB per worker
-        conn.execute("CREATE TABLE tblDetectionRaw (%s)" % ", ".join(DETECTION_DB_COLUMNS))
-        insert_sql = "INSERT INTO tblDetectionRaw VALUES (%s)" % ", ".join(["?"] * len(DETECTION_DB_COLUMNS))
-        
-        total_detections = 0
-        total_gps = 0
-        total_clock = 0
-        for path_str, receiver_name, receiver_type, config_offset in tasks:
-            result = parse_detections(
-                Path(path_str), receiver_name, receiver_type, tags, start, end, config_offset,
-                connection=conn, insert_sql=insert_sql, batch_size=200_000
-            )
-            if isinstance(result, tuple) and len(result) == 3 and all(isinstance(v, int) for v in result):
-                detections, gps_count, clock_count = result
+                gps_lat, gps_lon = parse_gps_coordinates(values[INTERNAL_IDX])
+                gps_ts = timestamp
+                gps_count += 1
+                continue
+            if len(raw_tag) >= 7 and raw_tag[:3] == "G72":
+                parsed_tag = raw_tag[3:7]
             else:
-                detections, gps_count, clock_count = result
-            total_detections += detections
-            total_gps += gps_count
-            total_clock += clock_count
-            print("Parsed %s: %s detections" % (Path(path_str).name, detections), flush=True)
-        conn.close()
-        return total_detections, total_gps, total_clock, None, tmp.name
-    except Exception as error:
-        return 0, 0, 0, str(error), None
+                parsed_tag = raw_tag
+            if not keep_all and parsed_tag not in tags:
+                continue
+            timestamp = _fast_timestamp(values[DT_IDX])
+            if timestamp is None:
+                continue
+            study_time = timestamp + shift
+            if start is not None and study_time < start:
+                continue
+            if end is not None and study_time > end:
+                continue
+            internal = parse_internal(values[INTERNAL_IDX], timestamp)
+            if internal is None:
+                continue
+            offset = internal["InternalOffset"]
+            offset_changed = previous_offset is not None and offset != previous_offset
+            previous_offset = offset
+            counter_restart = internal["InternalCounter"] in ("000", "001")
+            reasons = []
+            if offset_changed:
+                reasons.append("offset_change")
+            if counter_restart:
+                reasons.append("counter_restart")
+            if internal["ClockStatusMarker"]:
+                reasons.append("status_marker")
+            if internal["OneSecondAdjustmentEvidence"]:
+                reasons.append("one_second_adjustment_evidence")
+            event = 1 if reasons else 0
+            clock_count += event
+            signal = _fast_number(values[SIGSTR_IDX])
+            rows.append((
+                study_time.isoformat(sep=' ', timespec='microseconds'),
+                (study_time - EPOCH).total_seconds(),
+                receiver_name, receiver_type, firmware, file_format, serial,
+                path_str, source_row, values[INTERNAL_IDX].strip(),
+                internal["InternalGroup1"], internal["InternalGroup2"],
+                internal["InternalGroup3"], internal["InternalFlag"],
+                internal["InternalCounter"], internal["InternalOffset"],
+                internal["InternalStatus"], internal["InternalCounterValue"],
+                internal["InternalOffsetValue"],
+                internal["InternalPositionDifferenceSeconds"],
+                1 if internal["OneSecondAdjustmentEvidence"] else 0,
+                1 if internal["ClockStatusMarker"] else 0,
+                parsed_tag, None, signal, None, None, 1, None, None, "raw",
+                event, signal, _fast_number(values[TEMP_IDX]),
+                _fast_number(values[PRESSURE_IDX]), _fast_number(values[TILT_IDX]),
+                _fast_number(values[VBATT_IDX]), values[BITPERIOD_IDX].strip(),
+                _fast_number(values[THRESHOLD_IDX]),
+                1 if offset_changed else 0, 1 if counter_restart else 0,
+                ";".join(reasons),
+                # ATS GPS rows are UTC regardless of the receiver's detection time zone.
+                gps_ts.isoformat() if gps_ts else None,
+                gps_lat, gps_lon,
+                timestamp.isoformat(sep=' ', timespec='microseconds'), receiver_offset, shift_hours, offset_source,
+            ))
+    return rows, gps_count, clock_count
+
+
+def _parse_worker(task, tags=None, start=None, end=None):
+    path_str, receiver_name, receiver_type, config_offset = task
+    try:
+        rows, gps_count, clock_count = parse_detections(
+            Path(path_str), receiver_name, receiver_type, tags, start, end, config_offset
+        )
+        return Path(path_str).name, rows, gps_count, clock_count, None
+    except Exception as error:  # loud-but-continue: report and skip the file
+        return Path(path_str).name, [], 0, 0, str(error)
 
 
 
-def write_legacy_metadata(connection, config_path, gps_path, covariate_path, receivers, temperature_csv, hobo_dir, db_path):
+def write_legacy_metadata(connection, config_path, gps_path, covariate_path, receivers, temperature_csv, hobo_dir):
     receiver_table = load_receiver_table(gps_path, config_path)
     receiver_table = receiver_table[receiver_table["Rec_ID"].isin(receivers)]
     receiver_gps = load_receiver_gps(gps_path, receiver_table)
@@ -568,7 +444,7 @@ def write_legacy_metadata(connection, config_path, gps_path, covariate_path, rec
     beacon_registry = load_beacon_registry(config_path)
     raw_tags = pd.read_sql("select distinct Tag_ID from tblDetectionRaw", connection)
     raw_tags["TagType"] = tag_types(raw_tags["Tag_ID"], beacon_registry)
-    raw_tags = apply_tag_pulse_rates(raw_tags, beacon_registry, db_path=db_path)
+    raw_tags = apply_tag_pulse_rates(raw_tags, beacon_registry)
     raw_tags.to_sql("tblTag", connection, if_exists="replace", index=False)
     print("Created tblTag: %s rows" % len(raw_tags))
     missing_rate = raw_tags[raw_tags.pulseRate.isna()].Tag_ID.tolist()
@@ -633,15 +509,7 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         output.unlink()
-    # Delete stale WAL/SHM files from any previous run.
-    for suffix in ("-wal", "-shm"):
-        p = output.with_name(output.name + suffix)
-        if p.exists():
-            p.unlink()
     connection = sqlite3.connect(output)
-    # D: Fast SQLite settings for ATS parsing — default journal + no sync + 1 GB cache.
-    connection.execute("PRAGMA synchronous = OFF")
-    connection.execute("PRAGMA cache_size = -1000000")  # ~1 GB
     connection.execute(
         "CREATE TABLE tblDetectionRaw (%s)" % ", ".join(DETECTION_DB_COLUMNS)
     )
@@ -651,53 +519,32 @@ def main():
     )
     cursor = connection.cursor()
     totals = {"detections": 0, "gps": 0, "clock_events": 0}
-    temp_dbs = []
-    worker = partial(_parse_worker, tags=tags, start=start, end=end, db_path=str(output))
+    worker = partial(_parse_worker, tags=tags, start=start, end=end)
     workers = max(1, min(args.workers, os.cpu_count() or 2))
-    # Group tasks: each worker gets a batch of files → one temp DB per worker
-    task_batches = []
-    for i in range(workers):
-        batch = tasks[i::workers]  # round-robin distribution
-        if batch:
-            task_batches.append(batch)
+    # Batch commits: accumulate rows and flush every BATCH_ROWS to reduce
+    # disk fsyncs. 500k rows ≈ 200-300 MB RAM, ~2-3 commits total for
+    # the full season (vs 30-50 commits with one-per-file).
+    BATCH_ROWS = int(os.environ.get("PARSE_BATCH_ROWS", 500_000))
+    batch = []
     try:
         with Pool(processes=workers) as pool:
-            for detections, gps_count, clock_count, error, tmp_path in pool.imap_unordered(worker, task_batches):
+            for name, rows, gps_count, clock_count, error in pool.imap_unordered(worker, tasks):
                 if error is not None:
-                    print("WARNING: %s" % error)
+                    print("WARNING %s: %s" % (name, error))
                     continue
-                totals["detections"] += detections
-                totals["gps"] += gps_count
-                totals["clock_events"] += clock_count
-                if tmp_path:
-                    temp_dbs.append(tmp_path)
-                print("Worker batch complete: %d detections" % detections, flush=True)
-        # Merge all temp DBs into the final DB — read each temp DB and insert rows in batches
-        if temp_dbs:
-            print("Merging %d worker databases..." % len(temp_dbs), flush=True)
-            connection.execute("BEGIN")  # single transaction for entire merge
-            merged_count = 0
-            for i, tmp_path in enumerate(temp_dbs):
-                tmp_conn = sqlite3.connect(tmp_path, timeout=60.0)
-                tmp_conn.execute("PRAGMA journal_mode=DELETE")  # convert WAL to regular journal
-                cur = tmp_conn.execute("SELECT * FROM tblDetectionRaw")
-                batch = cur.fetchmany(100_000)
-                while batch:
-                    cursor.executemany(insert_sql, batch)
-                    merged_count += len(batch)
-                    if merged_count % 5_000_000 < 100_000:
-                        print("  ... %d rows merged so far" % merged_count, flush=True)
-                    batch = cur.fetchmany(100_000)
-                tmp_conn.close()
-                # Clean up temp files
-                for suffix in ("-wal", "-shm", "-journal"):
-                    wp = tmp_path + suffix
-                    if os.path.exists(wp):
-                        os.unlink(wp)
-                os.unlink(tmp_path)
-                print("  Merged %d/%d worker DBs (%d rows)" % (i+1, len(temp_dbs), merged_count), flush=True)
-            connection.commit()  # single commit at end
-            print("Merge complete. Total rows: %d" % merged_count, flush=True)
+                if rows:
+                    batch.extend(rows)
+                    totals["detections"] += len(rows)
+                    totals["gps"] += gps_count
+                    totals["clock_events"] += clock_count
+                    # Flush batch when full
+                    while len(batch) >= BATCH_ROWS:
+                        cursor.executemany(insert_sql, batch[:BATCH_ROWS])
+                        batch = batch[BATCH_ROWS:]
+                    print("Parsed %s: %s detections" % (name, len(rows)))
+        # Flush remaining rows
+        if batch:
+            cursor.executemany(insert_sql, batch)
         if args.legacy_db:
             gps_path = args.gps_csv or os.path.join(
                 os.path.dirname(args.config_xlsx), "..", "4_gps_datasets", "master_df_gps.csv"
@@ -715,7 +562,6 @@ def main():
                 set(targets["Receiver Name"]),
                 args.temperature_csv or str(data_root / "Temperature" / "2025_Temp_String_Data_5min_interpolated.csv"),
                 args.hobo_dir or str(data_root / "Tag Drag Period" / "DD_N"),
-                str(output),
             )
         connection.commit()
     finally:

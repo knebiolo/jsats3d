@@ -43,6 +43,9 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 import jsats3d  # noqa: E402  (legacy core, unchanged from Kevin's 7e3b90e)
 
+# Chan's method replaces Deng for O(n^3) vs O(C(n,4)) positioning
+_USE_CHAN = False
+
 warnings.filterwarnings("ignore")
 
 DERIVED_TABLES = [
@@ -233,16 +236,45 @@ def metronome(db, tag, work, method):
     index_table(db, "tblMetronomeSecondFiltered", "idx_metronome_second_rec_tag_seconds", ("Rec_ID", "Tag_ID", "seconds"))
 
 
+def _clock_fix_receiver(rec, all_receivers, db, scratch_base, figures_base, segmented_clock_dbscan):
+    """Module-level worker for parallel clock fix (picklable).
+    
+    Writes CSVs directly into scratch_base (flattened), keyed by rec name.
+    """
+    from pathlib import Path as _Path
+    scratch_base = _Path(scratch_base)
+    figures_base = _Path(figures_base)
+    # Use the main scratch folder directly (no subdirs) so epoch_fix_data_management
+    # can find all CSVs at the top level
+    clock = jsats3d.clock_fix_object(rec, all_receivers, str(db), str(scratch_base), str(figures_base))
+    clock.segmented_clock_dbscan = segmented_clock_dbscan
+    jsats3d.clock_fix(clock)
+    return True
+
+
 def clock_fix(db, receivers, work, *, segmented_clock_dbscan=False):
-    """clock_fix_serial.py for every receiver in the list, then load tblDetectionClockFixed."""
+    """clock_fix for every receiver in the list, then load tblDetectionClockFixed.
+    
+    Parallelized: processes multiple receivers simultaneously using multiprocessing.
+    """
+    import multiprocessing as _mp
     scratch = fresh_folder(work / "clock_fix_scratch")
     figures = work / "figures"
     figures.mkdir(parents=True, exist_ok=True)
-    for rec in receivers:
-        print("Clock fix: receiver %s" % rec)
-        clock = jsats3d.clock_fix_object(rec, receivers, str(db), scratch, str(figures))
-        clock.segmented_clock_dbscan = segmented_clock_dbscan
-        jsats3d.clock_fix(clock)
+    
+    # Run clock fix in parallel (min of 4 workers or number of receivers)
+    n_workers = min(4, len(receivers))
+    if n_workers > 1:
+        print("Clock fix: parallelizing across %d receivers with %d workers" % (len(receivers), n_workers))
+        with _mp.Pool(processes=n_workers) as pool:
+            pool.starmap(_clock_fix_receiver, [
+                (rec, receivers, db, scratch, figures, segmented_clock_dbscan)
+                for rec in receivers
+            ])
+    else:
+        for rec in receivers:
+            _clock_fix_receiver(rec, receivers, db, scratch, figures, segmented_clock_dbscan)
+    
     widen_table(db, "tblDetectionClockFixed", scratch)
     jsats3d.epoch_fix_data_management(scratch, str(db))
 
@@ -307,7 +339,7 @@ def deng(db, tag, receivers, out, figures, water_column=False):
     if pos.tag_data.empty:
         print("WARNING: tag %s has no filtered detections at these receivers; no positions" % tag)
         return None
-    pos.Deng(water_column=water_column)
+    pos.Chan(water_column=water_column) if _USE_CHAN else pos.Deng(water_column=water_column)
     return pos
 
 
