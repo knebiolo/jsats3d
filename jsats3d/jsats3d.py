@@ -2115,6 +2115,7 @@ class position():
         # Water column bounds for Z constraint
         z_min = float(self.ephemeris.Z_t.min()) - 3.0
         z_max = 0.0  # surface
+        z_median = float(np.median(self.ephemeris.Z_t.values))  # median receiver depth
         
         for trans_idx, transNo in enumerate(unique_trans):
             mask = transNos == transNo
@@ -2201,17 +2202,17 @@ class position():
                     sol_no += 1
                     continue
                 
-                # If Z is outside the water column, clamp it and re-solve for X, Y with Z fixed.
-                # This handles the case where Z is poorly constrained (horizontal receiver array).
+                # If Z is outside the water column, use median receiver depth and re-solve X,Y.
+                # For horizontal arrays, Z is poorly constrained - the median receiver depth
+                # is a better prior than clamping to the surface/seafloor bounds.
                 if Z > z_max or Z < z_min:
-                    Z_clamped = max(z_min, min(z_max, Z))
-                    # Re-solve: 2*dx*X + 2*dy*Y - 2*tau*f - tau^2*c^2 = b - 2*dz*Z_clamped
+                    Z = z_median
+                    # Re-solve: 2*dx*X + 2*dy*Y - 2*tau*f - tau^2*c^2 = b - 2*dz*Z
                     A4 = A[:, [0, 1, 3, 4]]  # [2*dx, 2*dy, -2*tau, -tau^2]
-                    b4 = b - A[:, 2] * Z_clamped  # subtract 2*dz*Z_clamped from b
+                    b4 = b - A[:, 2] * Z  # subtract 2*dz*Z from b
                     try:
                         u4 = np.linalg.lstsq(A4, b4, rcond=None)[0]
                         X, Y, f, c_sq = u4
-                        Z = Z_clamped
                         c = np.sqrt(max(c_sq, 0))
                     except np.linalg.LinAlgError:
                         pass  # keep original solution if re-solve fails
