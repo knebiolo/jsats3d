@@ -2112,6 +2112,10 @@ class position():
         # Build hull for in_hull check (same as Deng: 2D XY hull)
         self.convex_hull = ConvexHull(np.array(self.ephemeris[['X_t','Y_t']]))
         
+        # Water column bounds for Z constraint
+        z_min = float(self.ephemeris.Z_t.min()) - 3.0
+        z_max = 0.0  # surface
+        
         for trans_idx, transNo in enumerate(unique_trans):
             mask = transNos == transNo
             det_data = self.tag_data[mask]
@@ -2197,9 +2201,23 @@ class position():
                     sol_no += 1
                     continue
                 
+                # If Z is outside the water column, clamp it and re-solve for X, Y with Z fixed.
+                # This handles the case where Z is poorly constrained (horizontal receiver array).
+                if Z > z_max or Z < z_min:
+                    Z_clamped = max(z_min, min(z_max, Z))
+                    # Re-solve: 2*dx*X + 2*dy*Y - 2*tau*f - tau^2*c^2 = b - 2*dz*Z_clamped
+                    A4 = A[:, [0, 1, 3, 4]]  # [2*dx, 2*dy, -2*tau, -tau^2]
+                    b4 = b - A[:, 2] * Z_clamped  # subtract 2*dz*Z_clamped from b
+                    try:
+                        u4 = np.linalg.lstsq(A4, b4, rcond=None)[0]
+                        X, Y, f, c_sq = u4
+                        Z = Z_clamped
+                        c = np.sqrt(max(c_sq, 0))
+                    except np.linalg.LinAlgError:
+                        pass  # keep original solution if re-solve fails
+                
                 # Verify: check residuals (mean residual in m^2)
-                # Allow up to ~1000 m^2 mean residual to account for SoS variability
-                predicted_b = A @ u
+                predicted_b = A @ np.array([X, Y, Z, f, c_sq])
                 residuals = np.abs(b - predicted_b)
                 mean_residual = float(np.mean(residuals))
                 if mean_residual > 1000:
